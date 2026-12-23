@@ -5,7 +5,7 @@ import (
 	"go/types"
 	"time"
 
-	"proof/internal/smt"
+	"github.com/cheetahbyte/proof/internal/smt"
 )
 
 // Config configures the formal verifier.

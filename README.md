@@ -1,19 +1,51 @@
 # proof
 
 Bounded formal verification for ordinary Go code, backed by [Z3](https://github.com/Z3Prover/z3).
-Needs only the Go toolchain and a `z3` binary in `PATH`.
+
+## Install
+
+You need Go 1.24 or newer and a `z3` binary in `PATH`:
+
+```sh
+brew install z3        # macOS
+sudo apt install z3    # Debian/Ubuntu
+```
+
+Add the library to your module, and optionally install the CLI:
+
+```sh
+go get github.com/cheetahbyte/proof
+go install github.com/cheetahbyte/proof/cmd/proof@latest
+```
+
+`go install` puts `proof` in `$(go env GOPATH)/bin`, which must be in your `PATH`.
+
+## Usage
+
+Write `Proof*` functions in a `_test.go` file next to your code:
 
 ```go
+import (
+	"testing"
+
+	"github.com/cheetahbyte/proof"
+)
+
 func ProofSpend(requests, limit int) {
 	proof.Requires(requests >= 0 && limit >= 0)
 	allowed := Spend(requests, limit)
 	proof.Assert(allowed == (limit == 0 || requests < limit))
 }
 
-func TestProofs(t *testing.T) { proof.Verify(t) } // run through go test
+func TestProofs(t *testing.T) { proof.Verify(t) }
 ```
 
-    go run ./cmd/proof -v ./...    # or use the CLI; -h lists the flags
+Then run either of these:
+
+```sh
+go test ./...
+proof -v ./...    # -h lists the flags
+```
 
 ## What PASS means
 

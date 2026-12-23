@@ -9,8 +9,8 @@ import (
 	"sort"
 	"time"
 
-	"proof/internal/loader"
-	"proof/internal/verifier"
+	"github.com/cheetahbyte/proof/internal/loader"
+	"github.com/cheetahbyte/proof/internal/verifier"
 )
 
 func main() {

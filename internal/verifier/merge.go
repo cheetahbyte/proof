@@ -3,7 +3,7 @@ package verifier
 import (
 	"go/types"
 
-	"proof/internal/smt"
+	"github.com/cheetahbyte/proof/internal/smt"
 )
 
 // mergeStates joins paths that have reached the same program point, so that

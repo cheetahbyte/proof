@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"proof/internal/loader"
-	"proof/internal/verifier"
+	"github.com/cheetahbyte/proof/internal/loader"
+	"github.com/cheetahbyte/proof/internal/verifier"
 )
 
 func runProofSnippet(t *testing.T, src string, cfg verifier.Config) []*verifier.ProofResult {
@@ -18,7 +18,7 @@ func runProofSnippet(t *testing.T, src string, cfg verifier.Config) []*verifier.
 	if err != nil {
 		t.Fatal(err)
 	}
-	goMod := "module example\n\ngo 1.24\n\nrequire proof v0.0.0\n\nreplace proof => " + rootDir + "\n"
+	goMod := "module example\n\ngo 1.24\n\nrequire github.com/cheetahbyte/proof v0.0.0\n\nreplace github.com/cheetahbyte/proof => " + rootDir + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func runProofSnippet(t *testing.T, src string, cfg verifier.Config) []*verifier.
 func TestProofSpendAndCounterexample(t *testing.T) {
 	src := `package example
 
-import "proof"
+import "github.com/cheetahbyte/proof"
 
 func SpendOK(requests, limit int) bool {
 	return limit == 0 || requests < limit
@@ -85,7 +85,7 @@ func ProofSpendBuggy(requests, limit int) {
 func TestBitVectorOverflowVsMathInts(t *testing.T) {
 	src := `package example
 
-import "proof"
+import "github.com/cheetahbyte/proof"
 
 func ProofAddPositive(a, b int) {
 	proof.Requires(a > 0)
@@ -146,7 +146,7 @@ func ProofUnsafeDiv(a, b int) {
 func TestLoopsSwitchArraysAndCover(t *testing.T) {
 	src := `package example
 
-import "proof"
+import "github.com/cheetahbyte/proof"
 
 func Clamp(x, lo, hi int) int {
 	switch {

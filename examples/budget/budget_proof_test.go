@@ -3,7 +3,7 @@ package budget
 import (
 	"testing"
 
-	"proof"
+	"github.com/cheetahbyte/proof"
 )
 
 func ProofSpend(requests, limit int) {

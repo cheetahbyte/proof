@@ -3,7 +3,7 @@ package verifier_test
 import (
 	"testing"
 
-	"proof/internal/verifier"
+	"github.com/cheetahbyte/proof/internal/verifier"
 )
 
 func TestSoundness(t *testing.T) {
@@ -207,7 +207,7 @@ func boom(x int) int { if x > 3 { panic("boom") }; return x }
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			src := "package example\n\nimport \"proof\"\n\nvar _ = proof.Assert\n" + decls +
+			src := "package example\n\nimport \"github.com/cheetahbyte/proof\"\n\nvar _ = proof.Assert\n" + decls +
 				"\nfunc ProofX(" + tt.params + ") {" + tt.body + "\n}\n"
 			res := runProofSnippet(t, src, tt.cfg)[0]
 			if (res.Err != nil) != tt.err {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"proof/internal/verifier"
+	"github.com/cheetahbyte/proof/internal/verifier"
 )
 
 // TestDifferential compares both the solver encoding and constant folding with
@@ -60,7 +60,7 @@ func TestDifferential(t *testing.T) {
 		fmt.Fprintf(&folded, "\tok = ok && f%d(%s, %s) == %s\n", i, a, b, want)
 	}
 	var proofs strings.Builder
-	proofs.WriteString("package example\n\nimport \"proof\"\n\n" + funcs.String())
+	proofs.WriteString("package example\n\nimport \"github.com/cheetahbyte/proof\"\n\n" + funcs.String())
 	fmt.Fprintf(&proofs, "func ProofFolded() {\n\tok := true\n%s\tproof.Assert(ok)\n}\n", folded.String())
 	for i := range symbolic {
 		// Exclude inputs that legitimately panic.

@@ -6,7 +6,7 @@ import (
 	"go/token"
 	"go/types"
 
-	"proof/internal/smt"
+	"github.com/cheetahbyte/proof/internal/smt"
 )
 
 // Heap values are immutable: every write rebuilds the spine it touches, so

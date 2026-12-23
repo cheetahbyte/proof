@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"proof/internal/loader"
-	"proof/internal/verifier"
+	"github.com/cheetahbyte/proof/internal/loader"
+	"github.com/cheetahbyte/proof/internal/verifier"
 )
 
 // Option configures proof.Verify when running proofs inside `go test`.

@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"proof/internal/loader"
-	"proof/internal/smt"
+	"github.com/cheetahbyte/proof/internal/loader"
+	"github.com/cheetahbyte/proof/internal/smt"
 )
 
 // Verifier symbolically executes Proof* functions and checks obligations with Z3.
