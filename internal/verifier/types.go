@@ -1,6 +1,7 @@
 package verifier
 
 import (
+	"go/ast"
 	"go/token"
 	"go/types"
 	"time"
@@ -76,6 +77,8 @@ type ProofResult struct {
 	Outcomes   []CheckOutcome
 	Duration   time.Duration
 	Err        error
+
+	reached map[*ast.FuncDecl]bool // functions whose bodies were analysed
 }
 
 // Detail explains a failed outcome that has no counterexample.

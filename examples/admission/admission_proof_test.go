@@ -31,6 +31,40 @@ func ProofAdmit(parent Level, req Request, tree Tree, now time.Time) {
 	proof.Assert(checkBrief(req.Brief) == nil)
 }
 
+// ProofAdmitExact pins down the outcome for every input, including when Admit
+// must succeed and which error wins.
+func ProofAdmitExact(parent Level, req Request, tree Tree, now time.Time) {
+	proof.Requires(parent.Depth >= 0)
+
+	child, err := Admit(parent, req, tree, now)
+
+	permitted := parent.MayDelegate && parent.Depth < maxDepth &&
+		(!req.AllowDelegation || parent.Depth+1 < maxDepth)
+	validBrief := strings.TrimSpace(req.Brief) != "" && utf8.ValidString(req.Brief) &&
+		len(req.Brief) <= MaxBriefBytes
+	inTime := now.Before(parent.Deadline)
+	hasRoom := tree.Active < MaxActive && tree.Admitted < MaxAdmitted
+
+	switch {
+	case !permitted:
+		proof.Assert(errors.Is(err, ErrNotPermitted))
+	case !validBrief:
+		proof.Assert(errors.Is(err, ErrInvalid))
+	case !inTime:
+		proof.Assert(errors.Is(err, ErrDeadline))
+	case !hasRoom:
+		proof.Assert(errors.Is(err, ErrLimit))
+	default:
+		proof.Assert(err == nil)
+		proof.Assert(child.Depth == parent.Depth+1)
+		proof.Assert(child.MayDelegate == req.AllowDelegation)
+		proof.Assert(child.Deadline.Equal(parent.Deadline))
+	}
+	if err != nil {
+		proof.Assert(child.Depth == 0 && !child.MayDelegate && child.Deadline.IsZero())
+	}
+}
+
 func ProofCheckBrief(brief string) {
 	err := checkBrief(brief)
 	valid := strings.TrimSpace(brief) != "" && utf8.ValidString(brief) && len(brief) <= MaxBriefBytes

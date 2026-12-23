@@ -22,6 +22,7 @@ func main() {
 		mathInts      = flag.Bool("math-ints", false, "use unbounded mathematical integers instead of fixed-width bitvectors")
 		checkOverflow = flag.Bool("check-overflow", false, "check arithmetic operations for signed/unsigned overflow")
 		timeout       = flag.Duration("timeout", 30*time.Second, "solver timeout per query (negative disables)")
+		mutate        = flag.Bool("mutate", false, "plant small bugs in the code (in memory) and report which ones the proofs miss")
 		solverBin     = flag.String("solver", "z3", "path to SMT-LIB2 solver binary")
 	)
 	flag.Usage = func() {
@@ -76,7 +77,14 @@ func main() {
 			os.Exit(1)
 		}
 		for _, pkg := range pkgs {
-			results := v.VerifyPackage(pkg, filter)
+			var results []*verifier.ProofResult
+			var report *verifier.MutationReport
+			if *mutate {
+				report = v.Mutate(pkg, filter)
+				results = report.Baseline
+			} else {
+				results = v.VerifyPackage(pkg, filter)
+			}
 			if len(results) == 0 {
 				continue
 			}
@@ -88,6 +96,9 @@ func main() {
 				} else {
 					totalFailed++
 				}
+			}
+			if report != nil {
+				printMutants(report, *verbose)
 			}
 		}
 	}
@@ -147,6 +158,34 @@ func printResult(res *verifier.ProofResult, verbose, dumpSMT bool) {
 		if dumpSMT && oc.SMTScript != "" {
 			fmt.Printf("--- SMT-LIB2 ---\n%s----------------\n", oc.SMTScript)
 		}
+	}
+}
+
+func printMutants(report *verifier.MutationReport, verbose bool) {
+	for _, res := range report.Baseline {
+		if !res.Passed {
+			fmt.Printf("\nno bugs planted: fix the failing proofs first\n")
+			return
+		}
+	}
+	counts := make(map[verifier.MutantStatus]int)
+	for _, m := range report.Mutants {
+		counts[m.Status]++
+	}
+	fmt.Printf("\nplanted %d %s: %d caught, %d missed, %d inconclusive\n", len(report.Mutants), plural(len(report.Mutants), "bug", "bugs"),
+		counts[verifier.MutantCaught], counts[verifier.MutantMissed], counts[verifier.MutantInconclusive])
+	for _, m := range report.Mutants {
+		label := map[verifier.MutantStatus]string{
+			verifier.MutantCaught: "caught", verifier.MutantMissed: "MISSED", verifier.MutantInconclusive: "unsure",
+		}[m.Status]
+		if m.Status == verifier.MutantCaught && !verbose {
+			continue
+		}
+		fmt.Printf("      %s  %s:%d (%s): %s  =>  %s", label, filepath.Base(m.Pos.Filename), m.Pos.Line, m.Func, m.From, m.To)
+		if m.CaughtBy != "" {
+			fmt.Printf("  [%s]", m.CaughtBy)
+		}
+		fmt.Println()
 	}
 }
 

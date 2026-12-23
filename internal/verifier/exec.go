@@ -55,6 +55,7 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 		Name:    fn.Name.Name,
 		Pos:     pkg.Fset.Position(fn.Pos()),
 		Passed:  true,
+		reached: make(map[*ast.FuncDecl]bool),
 	}
 
 	ctx := &execCtx{
@@ -65,6 +66,7 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 		oblIdx:    make(map[oblKey]int),
 		sentinels: make(map[*types.Var]Value),
 		strs:      newStringModel(),
+		reached:   res.reached,
 	}
 
 	st := newState()
@@ -197,6 +199,7 @@ type execCtx struct {
 	lastError   int
 	wraps       []wrapped
 	strs        stringModel
+	reached     map[*ast.FuncDecl]bool
 }
 
 func (c *execCtx) errorf(pos token.Pos, format string, args ...any) error {
@@ -1681,6 +1684,7 @@ func (c *execCtx) enterCall(pos token.Pos, decl *ast.FuncDecl, st *state) (bool,
 }
 
 func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, callerState *state) ([]Value, []*state, error) {
+	c.reached[decl] = true
 	c.callStack = append(c.callStack, decl)
 	defer func() { c.callStack = c.callStack[:len(c.callStack)-1] }()
 

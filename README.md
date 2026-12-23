@@ -47,6 +47,19 @@ go test ./...
 proof -v ./...    # -h lists the flags
 ```
 
+## Is my proof strong enough?
+
+A proof only checks the rules you wrote. `-mutate` plants small bugs in the code your proofs reach, one at a
+time, and lists those that no proof notices:
+
+```sh
+proof -mutate ./...
+proof -mutate -run '^ProofSpend$' ./...    # judge a single proof
+```
+
+It works in memory and never changes your files. A missed bug means a rule is missing, or that the change
+makes no difference to behaviour, so missed bugs do not affect the exit code. Add `-v` to list caught bugs too.
+
 ## What PASS means
 
 - Every `Assert` holds for all inputs that satisfy the `Requires`/`Assume` conditions.
