@@ -64,6 +64,7 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 		shared:    make(map[string]string),
 		oblIdx:    make(map[oblKey]int),
 		sentinels: make(map[*types.Var]Value),
+		strs:      newStringModel(),
 	}
 
 	st := newState()
@@ -115,6 +116,7 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 		return res
 	}
 
+	ctx.describeStrings()
 	checks := make([]*smt.CheckResult, len(ctx.obligations))
 	errs := make([]error, len(ctx.obligations))
 	var wg sync.WaitGroup
@@ -193,6 +195,8 @@ type execCtx struct {
 	callStack   []*ast.FuncDecl
 	sentinels   map[*types.Var]Value
 	lastError   int
+	wraps       []wrapped
+	strs        stringModel
 }
 
 func (c *execCtx) errorf(pos token.Pos, format string, args ...any) error {
@@ -271,6 +275,9 @@ func (c *execCtx) freshSymbolic(smtBase, display string, t types.Type) (Value, e
 		}
 		return Value{Kind: ValScalar, Type: t, Expr: x}, nil
 	}
+	if isStringType(t) {
+		return c.freshString(smtBase, display, t), nil
+	}
 	if isTimeType(t) {
 		return c.freshTime(smtBase, display, t)
 	}
@@ -308,6 +315,9 @@ func (c *execCtx) zeroValue(t types.Type) (Value, error) {
 			return Value{Kind: ValScalar, Type: t, Expr: smt.BoolConst(false)}, nil
 		}
 		return Value{Kind: ValScalar, Type: t, Expr: smt.Int64Const(0, sort)}, nil
+	}
+	if isStringType(t) {
+		return Value{Kind: ValString, Type: t, Expr: stringID(0)}, nil
 	}
 	if isErrorType(t) {
 		return errorValue(0), nil
@@ -1290,8 +1300,10 @@ func (c *execCtx) applyBinary(op string, pos token.Pos, node ast.Node, lhs, rhs 
 		case isErr(lhs) || isErr(rhs):
 			var ok bool
 			if eq, ok = errorEq(coerce(lhs, errorType), coerce(rhs, errorType)); !ok {
-				return Value{}, c.errorf(pos, "comparing errors not created by errors.New is not supported in %s", c.nodeSource(node))
+				return Value{}, c.errorf(pos, "comparing errors not created by errors.New or fmt.Errorf is not supported in %s", c.nodeSource(node))
 			}
+		case lhs.Kind == ValString && rhs.Kind == ValString:
+			eq = smt.Eq(lhs.Expr, rhs.Expr)
 		case lhs.Kind == ValTime && rhs.Kind == ValTime:
 			return Value{}, c.errorf(pos, "comparing time.Time with == also compares location and monotonic clock; use Equal")
 		case isPtr(lhs) && isPtr(rhs):
@@ -1436,6 +1448,18 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 	// 1. Type conversion: T(x)
 	if tv, ok := c.pkg.Info.Types[call.Fun]; ok && tv.IsType() {
 		dstType := tv.Type
+		if isStringType(dstType) && isStringType(c.pkg.Info.Types[call.Args[0]].Type) {
+			vals, states, err := c.evalExpr(call.Args[0], st)
+			if err != nil {
+				return nil, nil, err
+			}
+			out := make([]Value, len(vals))
+			for i, v := range vals {
+				v.Type = dstType
+				out[i] = v
+			}
+			return out, states, nil
+		}
 		dstSort, ok := c.goTypeToSort(dstType)
 		if !ok {
 			return nil, nil, fmt.Errorf("%s: unsupported type conversion to %s", c.pkg.Fset.Position(call.Pos()), dstType)
@@ -1822,8 +1846,12 @@ func (c *execCtx) evalBuiltin(name string, call *ast.CallExpr, st *state) ([]Val
 		sort, _ := c.goTypeToSort(types.Typ[types.Int])
 		out := make([]Value, len(vals))
 		for i, v := range vals {
+			if v.Kind == ValString {
+				out[i] = Value{Kind: ValScalar, Type: types.Typ[types.Int], Expr: c.unaryString("len", v.Expr)}
+				continue
+			}
 			if v.Kind != ValArray {
-				return nil, nil, fmt.Errorf("%s: %s() only supported on fixed-size arrays", c.pkg.Fset.Position(call.Pos()), name)
+				return nil, nil, fmt.Errorf("%s: %s() only supported on strings and fixed-size arrays", c.pkg.Fset.Position(call.Pos()), name)
 			}
 			out[i] = Value{Kind: ValScalar, Type: types.Typ[types.Int], Expr: smt.Int64Const(int64(len(v.Elems)), sort)}
 		}
@@ -1841,6 +1869,11 @@ func (c *execCtx) evalBuiltin(name string, call *ast.CallExpr, st *state) ([]Val
 		out := make([]Value, len(states))
 		for i, args := range argLists {
 			acc := args[0]
+			for _, a := range args {
+				if a.Kind != ValScalar {
+					return nil, nil, c.errorf(call.Pos(), "%s is only supported on integers", name)
+				}
+			}
 			for _, next := range args[1:] {
 				cmp, err := smt.BinaryOp(op, next.Expr, acc.Expr)
 				if err != nil {
@@ -1858,6 +1891,9 @@ func (c *execCtx) evalBuiltin(name string, call *ast.CallExpr, st *state) ([]Val
 }
 
 func (c *execCtx) constToValue(val constant.Value, t types.Type) (Value, error) {
+	if val.Kind() == constant.String && isStringType(t) {
+		return Value{Kind: ValString, Type: t, Expr: c.stringConst(constant.StringVal(val))}, nil
+	}
 	sort, ok := c.goTypeToSort(t)
 	if !ok {
 		return Value{}, fmt.Errorf("unsupported constant type %s", t)

@@ -15,6 +15,15 @@ var ErrDeadline = errors.New("deadline")
 var ErrLimit = errors.New("limit")
 var ErrMutable = errors.New("mutable")
 func init() { ErrMutable = ErrLimit }
+type kind string
+func check(s string) error {
+	switch {
+	case strings.TrimSpace(s) == "": return fmt.Errorf("%w: empty", ErrLimit)
+	case !utf8.ValidString(s): return fmt.Errorf("%w: not valid", ErrLimit)
+	case len(s) > 100: return fmt.Errorf("%w: over %d bytes", ErrLimit, 100)
+	}
+	return nil
+}
 type customErr struct{}
 func (*customErr) Error() string { return "custom" }
 func typedNil() error { var p *customErr; return p }
@@ -253,6 +262,40 @@ func boom(x int) int { if x > 3 { panic("boom") }; return x }
 		{name: "Sub saturates", params: "a, b time.Time", body: `proof.Assert(b.Add(a.Sub(b)).Equal(a))`},
 		{name: "time ==", params: "a, b time.Time", err: true, body: `proof.Assert(a == b || true)`},
 		{name: "time.Now is arbitrary", params: "t time.Time", body: `proof.Assert(time.Now().After(t))`},
+		{name: "string validation with wrapping", params: "s string", pass: true, body: `
+			err := check(s)
+			proof.Cover(err == nil)
+			proof.Assert(errors.Is(err, ErrLimit) == (err != nil) && err != ErrLimit && !errors.Is(err, ErrDeadline))
+			proof.Assert(err != nil || len(s) > 0 && len(s) <= 100 && s != "" && utf8.ValidString(s))`},
+		{name: "string bound is refuted", params: "s string", body: `proof.Assert(check(s) != nil || len(s) < 100)`},
+		{name: "string constants", params: "s string", pass: true, body: `
+			proof.Assert(s != "abc" || len(s) == 3 && utf8.ValidString(s) && strings.TrimSpace(s) == "abc")
+			proof.Assert(s != " x " || strings.TrimSpace(s) == "x" && strings.ToUpper(strings.TrimSpace(s)) == "X")
+			proof.Assert(s != "\xff" || !utf8.ValidString(s))
+			k := kind(s)
+			switch k { case "a": proof.Assert(s == "a" && len(k) == 1) }
+			var z string
+			proof.Assert(z == "" && len(z) == 0)`},
+		{name: "string predicates", params: "s, p string", pass: true, body: `
+			proof.Assert(!strings.HasPrefix(s, "abc") || len(s) >= 3)
+			proof.Assert(strings.Contains(s, s) && strings.HasSuffix(s, "") && strings.HasPrefix("abc", "ab"))
+			proof.Assert(!strings.HasPrefix(s, p) || s != "" || p == "")`},
+		{name: "strings in math mode", params: "s string", pass: true, cfg: verifier.Config{MathInts: true}, body: `
+			proof.Assert(check(s) != nil || len(s) <= 100)`},
+		{name: "distinct strings of equal length", params: "a, b string", body: `proof.Assume(len(a) == len(b)); proof.Assert(a == b)`},
+		{name: "string min is not guessed", params: "a, b string", err: true, body: `proof.Assert(min(a, b) == a)`},
+		{name: "string order is not guessed", params: "a, b string", err: true, body: `proof.Assert(a < b || b <= a)`},
+		{name: "nested wrapping", params: "c bool", pass: true, body: `
+			base := ErrLimit
+			if c { base = ErrDeadline }
+			inner := fmt.Errorf("inner: %w", base)
+			outer := fmt.Errorf("%d %w", 1, inner)
+			proof.Assert(errors.Is(outer, inner) && !errors.Is(inner, outer) && !errors.Is(outer, nil))
+			proof.Assert(errors.Is(outer, ErrDeadline) == c && errors.Is(outer, ErrLimit) == !c)
+			both := fmt.Errorf("%w %w", ErrLimit, ErrDeadline)
+			proof.Assert(errors.Is(both, ErrLimit) && errors.Is(both, ErrDeadline))
+			proof.Assert(!errors.Is(fmt.Errorf("%v", ErrLimit), ErrLimit))`},
+		{name: "wrapping custom errors", err: true, body: `proof.Assert(fmt.Errorf("%w", typedNil()) != nil)`},
 		{name: "expression growth stays shared", params: "x int", pass: true, body: `
 			y := x
 			for i := 0; i < 15; i++ { y = y*y + y*3 + y }
@@ -261,7 +304,7 @@ func boom(x int) int { if x > 3 { panic("boom") }; return x }
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			src := "package example\n\nimport (\n\"errors\"\n\"time\"\n\n\"github.com/cheetahbyte/proof\"\n)\n\nvar _ = proof.Assert\n" + decls +
+			src := "package example\n\nimport (\n\"errors\"\n\"fmt\"\n\"strings\"\n\"time\"\n\"unicode/utf8\"\n\n\"github.com/cheetahbyte/proof\"\n)\n\nvar _ = proof.Assert\n" + decls +
 				"\nfunc ProofX(" + tt.params + ") {" + tt.body + "\n}\n"
 			res := runProofSnippet(t, src, tt.cfg)[0]
 			if (res.Err != nil) != tt.err {

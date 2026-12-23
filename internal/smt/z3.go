@@ -18,7 +18,8 @@ type Decl struct {
 	DisplayName string
 	Sort        Sort
 	Format      func(string) string // optional display of the decimal value
-	Def         string              // non-empty for a named shared subterm (define-fun) rather than an input
+	Def         string              // non-empty for a named term (define-fun) rather than an input; shown in models if it has a DisplayName
+	Params      []Sort              // non-empty for an uninterpreted function
 }
 
 // Status is the result of an SMT satisfiability check.
@@ -64,6 +65,17 @@ func (s *Solver) CheckSat(decls []Decl, assertions []Expr) (*CheckResult, error)
 	for _, d := range decls {
 		if d.Def != "" {
 			fmt.Fprintf(&script, "(define-fun %s () %s %s)\n", d.Name, d.Sort.SMT(), d.Def)
+			if d.DisplayName != "" {
+				inputs = append(inputs, d)
+			}
+			continue
+		}
+		if len(d.Params) > 0 {
+			params := make([]string, len(d.Params))
+			for i, p := range d.Params {
+				params[i] = p.SMT()
+			}
+			fmt.Fprintf(&script, "(declare-fun %s (%s) %s)\n", d.Name, strings.Join(params, " "), d.Sort.SMT())
 			continue
 		}
 		inputs = append(inputs, d)

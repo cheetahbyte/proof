@@ -131,7 +131,7 @@ const shareThreshold = 200
 // otherwise grow scripts exponentially.
 func (c *execCtx) share(v Value) Value {
 	switch v.Kind {
-	case ValScalar, ValError, ValTime:
+	case ValScalar, ValError, ValTime, ValString:
 		v.Expr = c.shareExpr(v.Expr)
 	case ValStruct:
 		fields := make(map[string]Value, len(v.Fields))
@@ -381,7 +381,7 @@ func iteValue(cond smt.Expr, thenV, elseV Value) (Value, error) {
 	out := thenV
 	var err error
 	switch thenV.Kind {
-	case ValScalar, ValError, ValTime:
+	case ValScalar, ValError, ValTime, ValString:
 		out.Expr = smt.Ite(cond, thenV.Expr, elseV.Expr)
 	case ValStruct:
 		out.Fields = make(map[string]Value, len(thenV.Fields))

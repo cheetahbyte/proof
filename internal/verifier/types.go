@@ -99,16 +99,17 @@ const (
 	ValPtr
 	ValTuple
 	ValNil
-	ValError // identity of an error created by errors.New, or nil
-	ValBoxed // some other non-nil error
-	ValTime  // instant of a time.Time
+	ValError  // identity of an error created by errors.New, or nil
+	ValBoxed  // some other non-nil error
+	ValTime   // instant of a time.Time
+	ValString // identity of a string
 )
 
 // Value is a symbolic Go value.
 type Value struct {
 	Kind   ValueKind
 	Type   types.Type
-	Expr   smt.Expr         // ValScalar, ValError, ValTime
+	Expr   smt.Expr         // ValScalar, ValError, ValTime, ValString
 	Fields map[string]Value // ValStruct
 	Elems  []Value          // ValArray
 	Addr   int              // ValPtr: heap cell

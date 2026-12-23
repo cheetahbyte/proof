@@ -3,14 +3,16 @@ package verifier
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/types"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/cheetahbyte/proof/internal/smt"
 )
 
-// Errors are identities: 0 is nil and every errors.New result is a distinct
+// Errors are identities: 0 is nil and every errors.New or fmt.Errorf result is a distinct
 // constant. Other concrete types stored in an error become ValBoxed, about
 // which only non-nilness is known.
 var errorSort = smt.BVSort(64, false)
@@ -124,22 +126,21 @@ func (c *execCtx) evalStd(call *ast.CallExpr, callee *types.Func, recv ast.Expr,
 	}
 	name := callee.FullName()
 	switch name {
-	case "errors.New":
-		if tv := c.pkg.Info.Types[call.Args[0]]; tv.Value == nil {
-			return nil, nil, true, c.errorf(call.Pos(), "errors.New is only supported with a constant message")
-		}
-		return []Value{c.newError()}, []*state{st}, true, nil
-
 	case "time.Now": // any instant: successive readings are not assumed to be ordered
 		line := c.pkg.Fset.Position(call.Pos()).Line
 		v, err := c.freshTime("now", c.uniqueDisplay(fmt.Sprintf("now@%d", line)), callee.Type().(*types.Signature).Results().At(0).Type())
 		return []Value{v}, []*state{st}, true, err
 
-	case "errors.Is",
+	case "errors.New", "fmt.Errorf", "errors.Is",
 		"(time.Time).Before", "(time.Time).After", "(time.Time).Equal", "(time.Time).Compare",
 		"(time.Time).IsZero", "(time.Time).Add", "(time.Time).Sub":
 	default:
-		return nil, nil, false, nil
+		if unaryStringFuncs[name] == nil && binaryStringFuncs[name] == nil {
+			return nil, nil, false, nil
+		}
+	}
+	if call.Ellipsis.IsValid() {
+		return nil, nil, true, c.errorf(call.Pos(), "passing a slice with ... is not supported")
 	}
 
 	recvVals, recvStates := []Value{{}}, []*state{st}
@@ -156,7 +157,12 @@ func (c *execCtx) evalStd(call *ast.CallExpr, callee *types.Func, recv ast.Expr,
 			}
 		}
 		for j, as := range argStates {
-			v, err := c.applyStd(name, recvVals[i], argLists[j])
+			var v Value
+			if name == "fmt.Errorf" {
+				v, err = c.newErrorf(call, argLists[j])
+			} else {
+				v, err = c.applyStd(name, recvVals[i], argLists[j])
+			}
 			if err != nil {
 				return nil, nil, true, c.errorf(call.Pos(), "%s: %w", c.nodeSource(call), err)
 			}
@@ -171,14 +177,25 @@ func (c *execCtx) applyStd(name string, recv Value, args []Value) (Value, error)
 	boolean := func(e smt.Expr, err error) (Value, error) {
 		return Value{Kind: ValScalar, Type: types.Typ[types.Bool], Expr: e}, err
 	}
+	if unaryStringFuncs[name] != nil {
+		res := c.unaryString(name, args[0].Expr)
+		if res.Sort() == stringSort {
+			return Value{Kind: ValString, Type: types.Typ[types.String], Expr: res}, nil
+		}
+		return boolean(res, nil)
+	}
+	if binaryStringFuncs[name] != nil {
+		return boolean(c.binaryString(name, args[0].Expr, args[1].Expr), nil)
+	}
+	if name == "errors.New" {
+		return c.newError(), nil
+	}
 	if name == "errors.Is" {
 		a, b := coerce(args[0], errorType), coerce(args[1], errorType)
-		// Without wrapping or custom Is methods, errors.Is is identity.
-		eq, ok := errorEq(a, b)
-		if !ok {
-			return Value{}, fmt.Errorf("only errors created by errors.New are supported")
+		if a.Kind != ValError || b.Kind != ValError {
+			return Value{}, fmt.Errorf("only errors created by errors.New or fmt.Errorf are supported")
 		}
-		return boolean(eq, nil)
+		return boolean(c.errorIs(a.Expr, b.Expr), nil)
 	}
 
 	t := recv.Expr
@@ -218,6 +235,89 @@ func (c *execCtx) applyStd(name string, recv Value, args []Value) (Value, error)
 	over, err := smt.BinaryOp(">", diff, smt.IntConst(hi, sort))
 	return Value{Kind: ValScalar, Type: types.Typ[types.Int64],
 		Expr: smt.Ite(under, smt.IntConst(lo, intSort), smt.Ite(over, smt.IntConst(hi, intSort), smt.CastBV(diff, intSort)))}, err
+}
+
+// wrapped records what the error with identity id, created by fmt.Errorf, wraps.
+type wrapped struct {
+	id   int
+	errs []smt.Expr
+}
+
+// errorIs follows wrapping. Errors only wrap older ones, so each wrapper needs
+// just the results of the wrappers before it.
+func (c *execCtx) errorIs(err, target smt.Expr) smt.Expr {
+	matches := make([]smt.Expr, 0, len(c.wraps))
+	is := func(e smt.Expr) smt.Expr {
+		res := smt.Eq(e, target)
+		for i, m := range matches {
+			res = smt.Or(res, smt.And(smt.Eq(e, errorValue(c.wraps[i].id).Expr), m))
+		}
+		return c.shareExpr(res)
+	}
+	for _, w := range c.wraps {
+		m := smt.BoolConst(false)
+		for _, e := range w.errs {
+			m = smt.Or(m, is(e))
+		}
+		matches = append(matches, m)
+	}
+	nilTarget := smt.Eq(target, smt.Int64Const(0, errorSort))
+	return smt.Ite(nilTarget, smt.Eq(err, target), is(err))
+}
+
+// newErrorf models fmt.Errorf: a new error that wraps its %w operands.
+func (c *execCtx) newErrorf(call *ast.CallExpr, args []Value) (Value, error) {
+	tv := c.pkg.Info.Types[call.Args[0]]
+	if tv.Value == nil {
+		return Value{}, fmt.Errorf("the format must be a constant")
+	}
+	verbs, operands, err := wrapVerbs(constant.StringVal(tv.Value))
+	if err != nil {
+		return Value{}, err
+	}
+	if operands != len(args)-1 {
+		return Value{}, fmt.Errorf("format expects %d operands, got %d", operands, len(args)-1)
+	}
+	var errs []smt.Expr
+	for _, i := range verbs {
+		v := args[i+1]
+		if v.Kind == ValNil && v.Type == nil {
+			v = errorValue(0)
+		}
+		if v.Kind != ValError {
+			return Value{}, fmt.Errorf("%%w is only supported for errors created by errors.New or fmt.Errorf")
+		}
+		errs = append(errs, c.shareExpr(v.Expr))
+	}
+	res := c.newError()
+	if len(errs) > 0 {
+		c.wraps = append(c.wraps, wrapped{c.lastError, errs})
+	}
+	return res, nil
+}
+
+// wrapVerbs returns the operand indices of %w verbs and the operand count.
+func wrapVerbs(format string) (wraps []int, operands int, err error) {
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			continue
+		}
+		i++
+		for i < len(format) && strings.IndexByte("+-# 0123456789.", format[i]) >= 0 {
+			i++
+		}
+		if i == len(format) || format[i] == '*' || format[i] == '[' {
+			return nil, 0, fmt.Errorf("unsupported format %q", format)
+		}
+		switch format[i] {
+		case '%':
+			continue
+		case 'w':
+			wraps = append(wraps, operands)
+		}
+		operands++
+	}
+	return wraps, operands, nil
 }
 
 // errorEq compares two error values; ok is false if the result is not modelled.

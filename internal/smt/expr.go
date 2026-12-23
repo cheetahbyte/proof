@@ -55,6 +55,15 @@ func (e Expr) Sort() Sort    { return e.sort }
 func (e Expr) SMT() string   { return e.smt }
 func (e Expr) IsConst() bool { return e.isConst }
 
+// Apply applies a declared function.
+func Apply(fn string, sort Sort, args ...Expr) Expr {
+	terms := make([]string, len(args))
+	for i, a := range args {
+		terms[i] = a.smt
+	}
+	return Expr{sort: sort, smt: "(" + fn + " " + strings.Join(terms, " ") + ")"}
+}
+
 // BoolConst returns a boolean constant expression.
 func BoolConst(v bool) Expr {
 	s := "false"
