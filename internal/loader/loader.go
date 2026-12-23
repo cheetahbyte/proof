@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // LoadedPackage contains the parsed AST, type information, and discovered
@@ -81,6 +84,11 @@ func LoadDir(dir string) ([]*LoadedPackage, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
 			continue
 		}
+		if match, err := build.Default.MatchFile(absDir, e.Name()); err != nil {
+			return nil, fmt.Errorf("build constraints %s: %w", e.Name(), err)
+		} else if !match {
+			continue
+		}
 		fullPath := filepath.Join(absDir, e.Name())
 		f, err := parser.ParseFile(fset, fullPath, nil, parser.ParseComments)
 		if err != nil {
@@ -141,7 +149,7 @@ func LoadDir(dir string) ([]*LoadedPackage, error) {
 				if obj, ok := info.Defs[fn.Name].(*types.Func); ok {
 					funcs[obj] = fn
 				}
-				if fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Proof") {
+				if fn.Recv == nil && isProofName(fn.Name.Name) {
 					proofs = append(proofs, fn)
 				}
 			}
@@ -161,6 +169,13 @@ func LoadDir(dir string) ([]*LoadedPackage, error) {
 	}
 
 	return result, nil
+}
+
+// isProofName applies the go test naming rule: "Proof" not followed by a lowercase letter.
+func isProofName(name string) bool {
+	rest, ok := strings.CutPrefix(name, "Proof")
+	r, _ := utf8.DecodeRuneInString(rest)
+	return ok && !unicode.IsLower(r)
 }
 
 // sourceImporter resolves imported packages via go/importer.Default() for

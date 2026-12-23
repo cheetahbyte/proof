@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"proof/internal/loader"
 	"proof/internal/verifier"
@@ -25,9 +26,15 @@ func WithOverflowCheck() Option {
 	return func(c *verifier.Config) { c.CheckOverflow = true }
 }
 
-// WithMaxUnwind sets the loop unrolling bound (default 16).
+// WithMaxUnwind sets the loop unrolling bound (default 16). A proof
+// fails if some input can exceed it.
 func WithMaxUnwind(n int) Option {
 	return func(c *verifier.Config) { c.MaxUnwind = n }
+}
+
+// WithTimeout sets the solver timeout per query (default 30s; negative disables it).
+func WithTimeout(d time.Duration) Option {
+	return func(c *verifier.Config) { c.Timeout = d }
 }
 
 // WithSolver sets the SMT-LIB2 solver binary path (default "z3").
@@ -71,7 +78,7 @@ func VerifyDir(t *testing.T, dir string, filter func(name string) bool, opts ...
 					t.Fatalf("verification error: %v", res.Err)
 				}
 				if res.Vacuous {
-					t.Log("warning: preconditions are unsatisfiable (proof is vacuously true)")
+					t.Fatal("vacuous proof: no input satisfies the preconditions")
 				}
 				if !res.Passed {
 					var b strings.Builder
@@ -81,6 +88,9 @@ func VerifyDir(t *testing.T, dir string, filter func(name string) bool, opts ...
 						}
 						loc := fmt.Sprintf("%s:%d", filepath.Base(oc.Obligation.Pos.Filename), oc.Obligation.Pos.Line)
 						fmt.Fprintf(&b, "\n  %s: %s", loc, oc.Obligation.Message)
+						if d := oc.Detail(); d != "" {
+							fmt.Fprintf(&b, " (%s)", d)
+						}
 						if len(oc.Counterexample) > 0 {
 							keys := make([]string, 0, len(oc.Counterexample))
 							for k := range oc.Counterexample {

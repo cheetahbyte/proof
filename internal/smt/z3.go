@@ -2,10 +2,14 @@ package smt
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"os/exec"
+	"runtime"
 	"strings"
+	"time"
 )
 
 // Decl is a declared symbolic constant.
@@ -13,6 +17,7 @@ type Decl struct {
 	Name        string
 	DisplayName string
 	Sort        Sort
+	Def         string // non-empty for a named shared subterm (define-fun) rather than an input
 }
 
 // Status is the result of an SMT satisfiability check.
@@ -33,15 +38,19 @@ type CheckResult struct {
 
 // Solver invokes an external SMT-LIB2 solver (Z3 by default).
 type Solver struct {
-	Binary string
+	Binary  string
+	Timeout time.Duration // per query; 0 means none
 }
 
-// NewSolver returns a Solver using the given binary (defaults to "z3").
-func NewSolver(binary string) *Solver {
+// slots caps concurrent solver processes across all proofs.
+var slots = make(chan struct{}, runtime.GOMAXPROCS(0))
+
+// NewSolver returns a Solver using the given binary (defaults to "z3") and per-query timeout.
+func NewSolver(binary string, timeout time.Duration) *Solver {
 	if binary == "" {
 		binary = "z3"
 	}
-	return &Solver{Binary: binary}
+	return &Solver{Binary: binary, Timeout: timeout}
 }
 
 // CheckSat checks whether the conjunction of assertions is satisfiable.
@@ -50,28 +59,48 @@ func (s *Solver) CheckSat(decls []Decl, assertions []Expr) (*CheckResult, error)
 	var script strings.Builder
 	script.WriteString("(set-option :produce-models true)\n")
 	script.WriteString("(set-logic ALL)\n")
+	var inputs []Decl
 	for _, d := range decls {
+		if d.Def != "" {
+			fmt.Fprintf(&script, "(define-fun %s () %s %s)\n", d.Name, d.Sort.SMT(), d.Def)
+			continue
+		}
+		inputs = append(inputs, d)
 		fmt.Fprintf(&script, "(declare-const %s %s)\n", d.Name, d.Sort.SMT())
 	}
 	for _, a := range assertions {
 		fmt.Fprintf(&script, "(assert %s)\n", a.SMT())
 	}
 	script.WriteString("(check-sat)\n")
-	if len(decls) > 0 {
-		names := make([]string, len(decls))
-		for i, d := range decls {
+	if len(inputs) > 0 {
+		names := make([]string, len(inputs))
+		for i, d := range inputs {
 			names[i] = d.Name
 		}
 		fmt.Fprintf(&script, "(get-value (%s))\n", strings.Join(names, " "))
 	}
 
 	smtText := script.String()
-	cmd := exec.Command(s.Binary, "-in", "-smt2")
+	slots <- struct{}{}
+	defer func() { <-slots }()
+	ctx := context.Background()
+	if s.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.Timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, s.Binary, "-in", "-smt2")
 	cmd.Stdin = strings.NewReader(smtText)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return &CheckResult{Status: StatusUnknown, Script: smtText}, nil
+	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, fmt.Errorf("solver %q not found in PATH (install Z3 or set the solver path): %w", s.Binary, err)
+	}
 
 	out := strings.TrimSpace(stdout.String())
 	lines := strings.Split(out, "\n")
@@ -94,10 +123,10 @@ func (s *Solver) CheckSat(decls []Decl, assertions []Expr) (*CheckResult, error)
 		return res, nil
 	case "sat":
 		res.Status = StatusSat
-		if len(lines) > 1 && len(decls) > 0 {
+		if len(lines) > 1 && len(inputs) > 0 {
 			modelText := strings.Join(lines[1:], "\n")
 			parsed := parseGetValue(modelText)
-			for _, d := range decls {
+			for _, d := range inputs {
 				if raw, ok := parsed[d.Name]; ok {
 					res.Model[d.DisplayName] = formatValue(raw, d.Sort)
 				}

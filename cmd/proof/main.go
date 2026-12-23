@@ -21,6 +21,7 @@ func main() {
 		maxUnwind     = flag.Int("unwind", 16, "maximum loop unrolling iterations")
 		mathInts      = flag.Bool("math-ints", false, "use unbounded mathematical integers instead of fixed-width bitvectors")
 		checkOverflow = flag.Bool("check-overflow", false, "check arithmetic operations for signed/unsigned overflow")
+		timeout       = flag.Duration("timeout", 30*time.Second, "solver timeout per query (negative disables)")
 		solverBin     = flag.String("solver", "z3", "path to SMT-LIB2 solver binary")
 	)
 	flag.Usage = func() {
@@ -61,6 +62,7 @@ func main() {
 		MathInts:      *mathInts,
 		CheckOverflow: *checkOverflow,
 		DumpSMT:       *dumpSMT,
+		Timeout:       *timeout,
 	})
 
 	totalProofs := 0
@@ -120,24 +122,14 @@ func printResult(res *verifier.ProofResult, verbose, dumpSMT bool) {
 		fmt.Printf("      error: %v\n", res.Err)
 	}
 	if res.Vacuous {
-		fmt.Printf("      warning: preconditions are unsatisfiable (proof is vacuously true)\n")
+		fmt.Printf("      error: vacuous proof: no input satisfies the preconditions\n")
 	}
-	if res.UnwindExceeded {
-		fmt.Printf("      note: loop exceeded -unwind bound; verification is bounded\n")
-	}
-
 	for _, oc := range res.Outcomes {
 		if oc.Passed && !verbose && !dumpSMT {
 			continue
 		}
 		loc := fmt.Sprintf("%s:%d", filepath.Base(oc.Obligation.Pos.Filename), oc.Obligation.Pos.Line)
-		kind := "assertion"
-		switch oc.Obligation.Kind {
-		case verifier.OblCover:
-			kind = "cover"
-		case verifier.OblSafety:
-			kind = "safety check"
-		}
+		kind := oc.Obligation.Kind
 
 		if oc.Passed {
 			fmt.Printf("      ok    %s (%s): %s\n", loc, kind, oc.Obligation.Message)
@@ -148,10 +140,8 @@ func printResult(res *verifier.ProofResult, verbose, dumpSMT bool) {
 			fmt.Printf("      FAIL  %s (%s): %s\n", loc, kind, oc.Obligation.Message)
 			if len(oc.Counterexample) > 0 {
 				printModel("counterexample", oc.Counterexample)
-			} else if oc.Obligation.Kind == verifier.OblCover {
-				fmt.Printf("            unreachable (unsat)\n")
-			} else {
-				fmt.Printf("            solver status: %s\n", oc.Status)
+			} else if d := oc.Detail(); d != "" {
+				fmt.Printf("            %s\n", d)
 			}
 		}
 		if dumpSMT && oc.SMTScript != "" {

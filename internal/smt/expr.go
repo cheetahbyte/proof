@@ -22,8 +22,8 @@ type Sort struct {
 	Signed bool // signedness in Go for SortBV
 }
 
-func BoolSort() Sort             { return Sort{Kind: SortBool} }
-func IntSort() Sort              { return Sort{Kind: SortInt} }
+func BoolSort() Sort { return Sort{Kind: SortBool} }
+func IntSort() Sort  { return Sort{Kind: SortInt} }
 func BVSort(width int, signed bool) Sort {
 	return Sort{Kind: SortBV, Width: width, Signed: signed}
 }
@@ -44,11 +44,11 @@ func (s Sort) SMT() string {
 
 // Expr is an immutable SMT-LIB2 expression.
 type Expr struct {
-	sort     Sort
-	smt      string
-	isConst  bool
-	boolVal  bool
-	intVal   *big.Int // non-nil for constant BV or Int
+	sort    Sort
+	smt     string
+	isConst bool
+	boolVal bool
+	intVal  *big.Int // non-nil for constant BV or Int
 }
 
 func (e Expr) Sort() Sort    { return e.sort }
@@ -166,15 +166,134 @@ func Eq(a, b Expr) Expr {
 	if a.smt == b.smt {
 		return BoolConst(true)
 	}
+	if a.intVal != nil && b.intVal != nil {
+		return BoolConst(a.intVal.Cmp(b.intVal) == 0)
+	}
+	if v, ok := a.BoolVal(); ok {
+		if v {
+			return b
+		}
+		return Not(b)
+	}
+	if v, ok := b.BoolVal(); ok {
+		if v {
+			return a
+		}
+		return Not(a)
+	}
 	return Expr{sort: BoolSort(), smt: fmt.Sprintf("(= %s %s)", a.smt, b.smt)}
 }
 
-// Neq returns (distinct a b).
-func Neq(a, b Expr) Expr {
-	if a.smt == b.smt {
-		return BoolConst(false)
+// Neq returns the negation of Eq.
+func Neq(a, b Expr) Expr { return Not(Eq(a, b)) }
+
+// goVal returns the Go-level value of a numeric constant (sign-adjusted for signed BVs).
+func (e Expr) goVal() (*big.Int, bool) {
+	if e.intVal == nil {
+		return nil, false
 	}
-	return Expr{sort: BoolSort(), smt: fmt.Sprintf("(distinct %s %s)", a.smt, b.smt)}
+	v := new(big.Int).Set(e.intVal)
+	if e.sort.Kind == SortBV && e.sort.Signed && v.Bit(e.sort.Width-1) == 1 {
+		v.Sub(v, new(big.Int).Lsh(big.NewInt(1), uint(e.sort.Width)))
+	}
+	return v, true
+}
+
+// Range returns the inclusive Go value range of a bitvector sort.
+func (s Sort) Range() (lo, hi *big.Int) {
+	one := big.NewInt(1)
+	if s.Signed {
+		hi = new(big.Int).Lsh(one, uint(s.Width-1))
+		lo = new(big.Int).Neg(hi)
+	} else {
+		hi = new(big.Int).Lsh(one, uint(s.Width))
+		lo = new(big.Int)
+	}
+	return lo, hi.Sub(hi, one)
+}
+
+// Fits reports whether v is representable in the sort.
+func (s Sort) Fits(v int64) bool {
+	if s.Kind != SortBV {
+		return s.Kind == SortInt
+	}
+	lo, hi := s.Range()
+	b := big.NewInt(v)
+	return b.Cmp(lo) >= 0 && b.Cmp(hi) <= 0
+}
+
+func foldBinary(op string, a, b Expr) (Expr, bool) {
+	x, ok1 := a.goVal()
+	y, ok2 := b.goVal()
+	if !ok1 || !ok2 {
+		return Expr{}, false
+	}
+	num := func(v *big.Int) (Expr, bool) { return IntConst(v, a.sort), true }
+	r := new(big.Int)
+	switch op {
+	case "+":
+		return num(r.Add(x, y))
+	case "-":
+		return num(r.Sub(x, y))
+	case "*":
+		return num(r.Mul(x, y))
+	case "<":
+		return BoolConst(x.Cmp(y) < 0), true
+	case "<=":
+		return BoolConst(x.Cmp(y) <= 0), true
+	case ">":
+		return BoolConst(x.Cmp(y) > 0), true
+	case ">=":
+		return BoolConst(x.Cmp(y) >= 0), true
+	case "/", "%":
+		if y.Sign() == 0 {
+			return Expr{}, false
+		}
+		if op == "/" {
+			return num(r.Quo(x, y))
+		}
+		return num(r.Rem(x, y))
+	}
+	if a.sort.Kind != SortBV {
+		return Expr{}, false
+	}
+	switch op {
+	case "&":
+		return num(r.And(x, y))
+	case "|":
+		return num(r.Or(x, y))
+	case "^":
+		return num(r.Xor(x, y))
+	case "&^":
+		return num(r.AndNot(x, y))
+	case "<<", ">>":
+		if y.Sign() < 0 {
+			return Expr{}, false
+		}
+		n := uint(a.sort.Width)
+		if y.Cmp(big.NewInt(int64(n))) < 0 {
+			n = uint(y.Uint64())
+		}
+		if op == "<<" {
+			return num(r.Lsh(x, n))
+		}
+		return num(r.Rsh(x, n))
+	}
+	return Expr{}, false
+}
+
+// shiftCount converts a non-negative count to dst's width, saturating at the
+// width: plain truncation would turn uint8(x)<<256 into a shift by 0.
+func shiftCount(n Expr, dst Sort) Expr {
+	if n.sort.Width <= dst.Width {
+		return CastBV(n, dst)
+	}
+	limit := Int64Const(int64(dst.Width), n.sort)
+	tooBig := bvCmp(false, "bvuge", "bvuge", n, limit)
+	if v, ok := n.goVal(); ok {
+		tooBig = BoolConst(v.Cmp(big.NewInt(int64(dst.Width))) >= 0)
+	}
+	return Ite(tooBig, Int64Const(int64(dst.Width), dst), CastBV(n, dst))
 }
 
 // Ite returns (ite cond thenExpr elseExpr).
@@ -202,6 +321,9 @@ func UnaryOp(op string, a Expr) (Expr, error) {
 	case "+":
 		return a, nil
 	case "-":
+		if v, ok := a.goVal(); ok {
+			return IntConst(v.Neg(v), a.sort), nil
+		}
 		switch a.sort.Kind {
 		case SortInt:
 			return Expr{sort: a.sort, smt: fmt.Sprintf("(- %s)", a.smt)}, nil
@@ -210,6 +332,9 @@ func UnaryOp(op string, a Expr) (Expr, error) {
 		}
 	case "^":
 		if a.sort.Kind == SortBV {
+			if v, ok := a.goVal(); ok {
+				return IntConst(v.Not(v), a.sort), nil
+			}
 			return Expr{sort: a.sort, smt: fmt.Sprintf("(bvnot %s)", a.smt)}, nil
 		}
 		return Expr{}, fmt.Errorf("bitwise complement ^ requires bitvector mode (disable -math-ints)")
@@ -219,6 +344,9 @@ func UnaryOp(op string, a Expr) (Expr, error) {
 
 // BinaryOp applies a Go binary operator on two expressions of matching sort.
 func BinaryOp(op string, a, b Expr) (Expr, error) {
+	if (op == "==" || op == "!=") && a.sort != b.sort {
+		return Expr{}, fmt.Errorf("operator %q on mismatched sorts %v and %v", op, a.sort, b.sort)
+	}
 	switch op {
 	case "&&":
 		return And(a, b), nil
@@ -228,6 +356,13 @@ func BinaryOp(op string, a, b Expr) (Expr, error) {
 		return Eq(a, b), nil
 	case "!=":
 		return Neq(a, b), nil
+	}
+
+	if isShift := op == "<<" || op == ">>"; !isShift && a.sort != b.sort {
+		return Expr{}, fmt.Errorf("operator %q on mismatched sorts %v and %v", op, a.sort, b.sort)
+	}
+	if e, ok := foldBinary(op, a, b); ok {
+		return e, nil
 	}
 
 	if a.sort.Kind == SortInt {
@@ -281,10 +416,10 @@ func BinaryOp(op string, a, b Expr) (Expr, error) {
 		case "&^":
 			return Expr{sort: a.sort, smt: fmt.Sprintf("(bvand %s (bvnot %s))", a.smt, b.smt)}, nil
 		case "<<":
-			bCast := CastBV(b, a.sort)
+			bCast := shiftCount(b, a.sort)
 			return Expr{sort: a.sort, smt: fmt.Sprintf("(bvshl %s %s)", a.smt, bCast.smt)}, nil
 		case ">>":
-			bCast := CastBV(b, a.sort)
+			bCast := shiftCount(b, a.sort)
 			if signed {
 				return Expr{sort: a.sort, smt: fmt.Sprintf("(bvashr %s %s)", a.smt, bCast.smt)}, nil
 			}
@@ -330,7 +465,11 @@ func intTruncDiv(a, b Expr) Expr {
 // truncating, or reinterpreting signedness as Go integer conversions do).
 func CastBV(e Expr, dst Sort) Expr {
 	if e.sort.Kind != SortBV || dst.Kind != SortBV {
-		return Expr{sort: dst, smt: e.smt}
+		e.sort = dst
+		return e
+	}
+	if v, ok := e.goVal(); ok {
+		return IntConst(v, dst)
 	}
 	if e.sort.Width == dst.Width {
 		return Expr{sort: dst, smt: e.smt}
@@ -352,8 +491,15 @@ func NoOverflow(op string, a, b Expr) (Expr, bool) {
 		return BoolConst(true), false
 	}
 	w := a.sort.Width
+	if op == "/" {
+		if !a.sort.Signed {
+			return BoolConst(true), false
+		}
+		lo, _ := a.sort.Range()
+		return Not(And(Eq(a, IntConst(lo, a.sort)), Eq(b, Int64Const(-1, b.sort)))), true
+	}
 	if a.sort.Signed {
-		// Sign-extend to w+1 bits and check that the result fits in signed w bits.
+		// Sign-extend to 2w bits and check that the result fits in signed w bits.
 		wide := BVSort(w*2, true)
 		aw := CastBV(a, wide)
 		bw := CastBV(b, wide)

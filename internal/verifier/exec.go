@@ -8,8 +8,12 @@ import (
 	"go/printer"
 	"go/token"
 	"go/types"
+	"maps"
 	"math/big"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"proof/internal/loader"
@@ -27,7 +31,7 @@ func New(cfg Config) *Verifier {
 	cfg.defaults()
 	return &Verifier{
 		cfg:    cfg,
-		solver: smt.NewSolver(cfg.SolverBinary),
+		solver: smt.NewSolver(cfg.SolverBinary, cfg.Timeout),
 	}
 }
 
@@ -54,10 +58,11 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 	}
 
 	ctx := &execCtx{
-		v:    v,
-		pkg:  pkg,
-		res:  res,
-		used: make(map[string]int),
+		v:      v,
+		pkg:    pkg,
+		used:   make(map[string]int),
+		shared: make(map[string]string),
+		oblIdx: make(map[oblKey]int),
 	}
 
 	st := newState()
@@ -79,10 +84,20 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 					res.Duration = time.Since(start)
 					return res
 				}
-				st.bind(obj, val)
+				ctx.bind(st, obj, val)
 			}
 		}
 	}
+
+	// Register covers up front so that one no path ever reaches still fails.
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if callee, _ := ctx.resolveCallee(call.Fun); isPrimitive(callee) && callee.Name() == "Cover" {
+				ctx.addObligation(OblCover, call.Pos(), ctx.nodeSource(call.Args[0]), smt.BoolConst(false))
+			}
+		}
+		return true
+	})
 
 	finalStates, err := ctx.execBlock(fn.Body, []*state{st})
 	if err != nil {
@@ -92,78 +107,61 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 		return res
 	}
 
-	// Check vacuity: if preconditions/assumptions made every path unsatisfiable, warn!
-	if len(ctx.obligations) > 0 || len(finalStates) > 0 {
-		var pcs []smt.Expr
-		for _, s := range finalStates {
-			pcs = append(pcs, s.pc)
-		}
-		for _, ob := range ctx.obligations {
-			pcs = append(pcs, ob.PathCond)
-		}
-		anyPath := smt.Or(pcs...)
-		vacCheck, err := v.solver.CheckSat(ctx.decls, []smt.Expr{anyPath})
-		if err == nil && vacCheck.Status == smt.StatusUnsat {
-			res.Vacuous = true
-		}
+	fail := func(err error) *ProofResult {
+		res.Passed = false
+		res.Err = err
+		res.Duration = time.Since(start)
+		return res
 	}
 
-	// Solve each verification obligation with Z3.
-	for _, ob := range ctx.obligations {
-		switch ob.Kind {
-		case OblAssert, OblSafety:
-			res.Assertions++
-			// Prove: PathCond => Cond, i.e., check UNSAT of (PathCond && !Cond).
-			query := smt.And(ob.PathCond, smt.Not(ob.Cond))
-			chk, err := v.solver.CheckSat(ctx.decls, []smt.Expr{query})
-			if err != nil {
-				res.Passed = false
-				res.Err = err
-				res.Duration = time.Since(start)
-				return res
-			}
-			outcome := CheckOutcome{
-				Obligation: ob,
-				Status:     chk.Status,
-				Passed:     chk.Status == smt.StatusUnsat,
-			}
-			if chk.Status == smt.StatusSat {
-				outcome.Counterexample = chk.Model
-			}
-			if v.cfg.DumpSMT {
-				outcome.SMTScript = chk.Script
-			}
-			if !outcome.Passed {
-				res.Passed = false
-			}
-			res.Outcomes = append(res.Outcomes, outcome)
+	checks := make([]*smt.CheckResult, len(ctx.obligations))
+	errs := make([]error, len(ctx.obligations))
+	var wg sync.WaitGroup
+	for i, ob := range ctx.obligations {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			checks[i], errs[i] = ctx.checkSat(smt.Or(ob.Cases...))
+		}()
+	}
+	wg.Wait()
 
-		case OblCover:
+	for i, ob := range ctx.obligations {
+		chk := checks[i]
+		if errs[i] != nil {
+			return fail(errs[i])
+		}
+		want := smt.StatusUnsat
+		if ob.Kind == OblCover {
 			res.Covers++
-			// Prove reachability: check SAT of (PathCond && Cond).
-			query := smt.And(ob.PathCond, ob.Cond)
-			chk, err := v.solver.CheckSat(ctx.decls, []smt.Expr{query})
-			if err != nil {
-				res.Passed = false
-				res.Err = err
-				res.Duration = time.Since(start)
-				return res
-			}
-			outcome := CheckOutcome{
-				Obligation: ob,
-				Status:     chk.Status,
-				Passed:     chk.Status == smt.StatusSat,
-			}
-			if chk.Status == smt.StatusSat {
-				outcome.Counterexample = chk.Model
-			}
-			if v.cfg.DumpSMT {
-				outcome.SMTScript = chk.Script
-			}
-			if !outcome.Passed {
-				res.Passed = false
-			}
-			res.Outcomes = append(res.Outcomes, outcome)
+			want = smt.StatusSat
+		} else {
+			res.Assertions++
+		}
+		outcome := CheckOutcome{Obligation: ob, Status: chk.Status, Passed: chk.Status == want}
+		if chk.Status == smt.StatusSat {
+			outcome.Counterexample = chk.Model
+		}
+		if v.cfg.DumpSMT {
+			outcome.SMTScript = chk.Script
+		}
+		res.Passed = res.Passed && outcome.Passed
+		res.Outcomes = append(res.Outcomes, outcome)
+	}
+
+	// If everything held but no input reaches the end, the proof says nothing.
+	if res.Passed {
+		var ends []smt.Expr
+		for _, s := range finalStates {
+			ends = append(ends, s.pc)
+		}
+		chk, err := ctx.checkSat(smt.Or(ends...))
+		if err != nil {
+			return fail(err)
+		}
+		if chk.Status == smt.StatusUnsat {
+			res.Vacuous = true
+			res.Passed = false
 		}
 	}
 
@@ -171,88 +169,76 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 	return res
 }
 
+const (
+	maxCallDepth = 32
+	maxPaths     = 1 << 12
+)
+
+type oblKey struct {
+	kind ObligationKind
+	pos  token.Pos
+	msg  string
+}
+
 type execCtx struct {
 	v           *Verifier
 	pkg         *loader.LoadedPackage
-	res         *ProofResult
 	decls       []smt.Decl
+	assumptions []smt.Expr // facts about inputs, asserted in every query
 	obligations []Obligation
+	oblIdx      map[oblKey]int
 	used        map[string]int
-	callDepth   int
+	shared      map[string]string // term -> defined name
+	callStack   []*ast.FuncDecl
 }
 
+func (c *execCtx) errorf(pos token.Pos, format string, args ...any) error {
+	return fmt.Errorf("%s: %w", c.pkg.Fset.Position(pos), fmt.Errorf(format, args...))
+}
+
+// uniqueName prefixes inputs so Go names cannot clash with SMT-LIB symbols such as "and".
 func (c *execCtx) uniqueName(base string) string {
-	sanitized := strings.Map(func(r rune) rune {
+	name := "v_" + strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
 			return r
 		}
 		return '_'
 	}, base)
-	if sanitized == "" {
-		sanitized = "v"
+	n := c.used[name]
+	c.used[name] = n + 1
+	if n > 0 {
+		name = fmt.Sprintf("%s!%d", name, n)
 	}
-	if sanitized[0] >= '0' && sanitized[0] <= '9' {
-		sanitized = "v_" + sanitized
-	}
-	n := c.used[sanitized]
-	c.used[sanitized] = n + 1
-	if n == 0 {
-		return sanitized
-	}
-	return fmt.Sprintf("%s_%d", sanitized, n)
+	return name
 }
 
-func (c *execCtx) goTypeToSort(t types.Type) (smt.Sort, bool) {
+var intSorts = map[types.BasicKind]smt.Sort{
+	types.Int: smt.BVSort(64, true), types.Int64: smt.BVSort(64, true), types.UntypedInt: smt.BVSort(64, true),
+	types.Int8: smt.BVSort(8, true), types.Int16: smt.BVSort(16, true),
+	types.Int32: smt.BVSort(32, true), types.UntypedRune: smt.BVSort(32, true),
+	types.Uint: smt.BVSort(64, false), types.Uint64: smt.BVSort(64, false), types.Uintptr: smt.BVSort(64, false),
+	types.Uint8: smt.BVSort(8, false), types.Uint16: smt.BVSort(16, false), types.Uint32: smt.BVSort(32, false),
+}
+
+// machineSort returns the fixed-width sort of an integer type, regardless of MathInts.
+func machineSort(t types.Type) (smt.Sort, bool) {
 	b, ok := t.Underlying().(*types.Basic)
 	if !ok {
 		return smt.Sort{}, false
 	}
-	switch b.Kind() {
-	case types.Bool, types.UntypedBool:
+	s, ok := intSorts[b.Kind()]
+	return s, ok
+}
+
+func (c *execCtx) goTypeToSort(t types.Type) (smt.Sort, bool) {
+	if b, ok := t.Underlying().(*types.Basic); ok && b.Info()&types.IsBoolean != 0 {
 		return smt.BoolSort(), true
-	case types.Int, types.Int64, types.UntypedInt:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(64, true), true
-	case types.Int8:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(8, true), true
-	case types.Int16:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(16, true), true
-	case types.Int32:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(32, true), true
-	case types.Uint, types.Uint64, types.Uintptr:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(64, false), true
-	case types.Uint8:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(8, false), true
-	case types.Uint16:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(16, false), true
-	case types.Uint32:
-		if c.v.cfg.MathInts {
-			return smt.IntSort(), true
-		}
-		return smt.BVSort(32, false), true
-	default:
-		return smt.Sort{}, false
 	}
+	s, ok := machineSort(t)
+	if ok && c.v.cfg.MathInts {
+		return smt.IntSort(), true
+	}
+	return s, ok
 }
 
 func (c *execCtx) freshSymbolic(smtBase, display string, t types.Type) (Value, error) {
@@ -263,11 +249,15 @@ func (c *execCtx) freshSymbolic(smtBase, display string, t types.Type) (Value, e
 			DisplayName: display,
 			Sort:        sort,
 		})
-		return Value{
-			Kind: ValScalar,
-			Type: t,
-			Expr: smt.Var(name, sort),
-		}, nil
+		x := smt.Var(name, sort)
+		if ms, isInt := machineSort(t); isInt && c.v.cfg.MathInts && !ms.Signed {
+			nonNeg, err := smt.BinaryOp(">=", x, smt.Int64Const(0, sort))
+			if err != nil {
+				return Value{}, err
+			}
+			c.assumptions = append(c.assumptions, nonNeg)
+		}
+		return Value{Kind: ValScalar, Type: t, Expr: x}, nil
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
@@ -342,14 +332,51 @@ func (c *execCtx) nodeSource(n ast.Node) string {
 	return buf.String()
 }
 
-func (c *execCtx) addObligation(kind ObligationKind, pos token.Pos, msg string, pc, cond smt.Expr) {
-	c.obligations = append(c.obligations, Obligation{
-		Kind:     kind,
-		Pos:      c.pkg.Fset.Position(pos),
-		Message:  msg,
-		PathCond: pc,
-		Cond:     cond,
-	})
+// addObligation records that the obligation is violated (or, for covers, witnessed) when cond holds.
+func (c *execCtx) addObligation(kind ObligationKind, pos token.Pos, msg string, cond smt.Expr) {
+	key := oblKey{kind, pos, msg}
+	i, ok := c.oblIdx[key]
+	if !ok {
+		i = len(c.obligations)
+		c.oblIdx[key] = i
+		c.obligations = append(c.obligations, Obligation{Kind: kind, Pos: c.pkg.Fset.Position(pos), Message: msg})
+	}
+	c.obligations[i].Cases = append(c.obligations[i].Cases, cond)
+}
+
+// require adds a safety check; execution continues only where it holds, as Go would have panicked.
+func (c *execCtx) require(st *state, pos token.Pos, msg string, cond smt.Expr) {
+	if b, ok := cond.BoolVal(); ok && b {
+		return
+	}
+	c.addObligation(OblSafety, pos, msg, smt.And(st.pc, smt.Not(cond)))
+	st.pc = smt.And(st.pc, cond)
+}
+
+func (c *execCtx) checkSat(cond smt.Expr) (*smt.CheckResult, error) {
+	return c.v.solver.CheckSat(c.decls, append(slices.Clone(c.assumptions), cond))
+}
+
+func (c *execCtx) feasible(st *state) (bool, error) {
+	chk, err := c.checkSat(st.pc)
+	if err != nil {
+		return false, err
+	}
+	return chk.Status != smt.StatusUnsat, nil
+}
+
+// branch splits st on cond, dropping sides that are constant-false.
+func branch(st *state, cond smt.Expr) (yes, no *state) {
+	if b, ok := cond.BoolVal(); ok {
+		if b {
+			return st, nil
+		}
+		return nil, st
+	}
+	yes, no = st.clone(), st
+	yes.pc = smt.And(st.pc, cond)
+	no.pc = smt.And(st.pc, smt.Not(cond))
+	return yes, no
 }
 
 func (c *execCtx) execBlock(block *ast.BlockStmt, states []*state) ([]*state, error) {
@@ -377,6 +404,10 @@ func (c *execCtx) execStmt(stmt ast.Stmt, states []*state) ([]*state, error) {
 		}
 		out = append(out, next...)
 	}
+	out = c.mergeStates(out)
+	if len(out) > maxPaths {
+		return nil, c.errorf(stmt.Pos(), "too many paths (more than %d); tighten preconditions or lower the unwinding bound", maxPaths)
+	}
 	return out, nil
 }
 
@@ -394,7 +425,7 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 
 	case *ast.DeclStmt:
 		gd, ok := s.Decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.VAR {
+		if !ok || gd.Tok != token.VAR { // consts and types need no execution
 			return []*state{st}, nil
 		}
 		cur := []*state{st}
@@ -419,7 +450,7 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 						if err != nil {
 							return nil, err
 						}
-						cst.bind(vObj, zv)
+						c.bind(cst, vObj, zv)
 					}
 					nextCur = append(nextCur, cst)
 				} else {
@@ -433,7 +464,7 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 								continue
 							}
 							vObj := c.pkg.Info.Defs[name].(*types.Var)
-							ns.bind(vObj, vals[i][j].clone())
+							c.bind(ns, vObj, vals[i][j])
 						}
 						nextCur = append(nextCur, ns)
 					}
@@ -447,37 +478,11 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 		return c.execAssign(s, st)
 
 	case *ast.IncDecStmt:
-		op := token.ADD
+		op := "+"
 		if s.Tok == token.DEC {
-			op = token.SUB
+			op = "-"
 		}
-		lhsVal, statesAfter, err := c.evalExpr(s.X, st)
-		if err != nil {
-			return nil, err
-		}
-		var out []*state
-		for i, ns := range statesAfter {
-			one := smt.Int64Const(1, lhsVal[i].Expr.Sort())
-			opStr := "+"
-			if op == token.SUB {
-				opStr = "-"
-			}
-			if c.v.cfg.CheckOverflow {
-				if noOv, ok := smt.NoOverflow(opStr, lhsVal[i].Expr, one); ok {
-					c.addObligation(OblSafety, s.Pos(), fmt.Sprintf("overflow in %s", c.nodeSource(s)), ns.pc, noOv)
-				}
-			}
-			resExpr, err := smt.BinaryOp(opStr, lhsVal[i].Expr, one)
-			if err != nil {
-				return nil, err
-			}
-			newVal := Value{Kind: ValScalar, Type: lhsVal[i].Type, Expr: resExpr}
-			if err := c.assignLHS(s.X, newVal, ns); err != nil {
-				return nil, err
-			}
-			out = append(out, ns)
-		}
-		return out, nil
+		return c.execUpdate(s, s.X, op, nil, st)
 
 	case *ast.IfStmt:
 		cur := []*state{st}
@@ -499,45 +504,22 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 				return nil, err
 			}
 			for i, cs := range condStates {
-				cond := condVals[i].Expr
-				if b, isConst := cond.BoolVal(); isConst {
-					if b {
-						thenOut, err := c.execBlock(s.Body, []*state{cs})
-						if err != nil {
-							return nil, err
-						}
-						out = append(out, thenOut...)
-					} else if s.Else != nil {
-						elseOut, err := c.execStmt(s.Else, []*state{cs})
-						if err != nil {
-							return nil, err
-						}
-						out = append(out, elseOut...)
-					} else {
-						out = append(out, cs)
+				yes, no := branch(cs, condVals[i].Expr)
+				if yes != nil {
+					thenOut, err := c.execBlock(s.Body, []*state{yes})
+					if err != nil {
+						return nil, err
 					}
-					continue
+					out = append(out, thenOut...)
 				}
-
-				// Fork into then and else paths.
-				thenState := cs.clone()
-				thenState.pc = smt.And(thenState.pc, cond)
-				thenOut, err := c.execBlock(s.Body, []*state{thenState})
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, thenOut...)
-
-				elseState := cs.clone()
-				elseState.pc = smt.And(elseState.pc, smt.Not(cond))
-				if s.Else != nil {
-					elseOut, err := c.execStmt(s.Else, []*state{elseState})
+				if no != nil && s.Else != nil {
+					elseOut, err := c.execStmt(s.Else, []*state{no})
 					if err != nil {
 						return nil, err
 					}
 					out = append(out, elseOut...)
-				} else {
-					out = append(out, elseState)
+				} else if no != nil {
+					out = append(out, no)
 				}
 			}
 		}
@@ -549,6 +531,9 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 	case *ast.ForStmt:
 		return c.execFor(s, st)
 
+	case *ast.RangeStmt:
+		return c.execRange(s, st)
+
 	case *ast.BranchStmt:
 		if s.Label != nil {
 			return nil, fmt.Errorf("%s: labeled %s is not supported", c.pkg.Fset.Position(s.Pos()), s.Tok)
@@ -558,6 +543,8 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 			st.broke = true
 		case token.CONTINUE:
 			st.continued = true
+		default: // a valid fallthrough is consumed by execSwitch
+			return nil, c.errorf(s.Pos(), "%s is not supported", s.Tok)
 		}
 		return []*state{st}, nil
 
@@ -581,166 +568,101 @@ func (c *execCtx) execStmtOne(stmt ast.Stmt, st *state) ([]*state, error) {
 	}
 }
 
-func (c *execCtx) execAssign(s *ast.AssignStmt, st *state) ([]*state, error) {
-	// Compound assignments (+=, -=, etc.)
-	if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
-		opStr := strings.TrimSuffix(s.Tok.String(), "=")
-		lhsVals, states1, err := c.evalExpr(s.Lhs[0], st)
-		if err != nil {
-			return nil, err
-		}
-		var out []*state
-		for i, s1 := range states1 {
-			rhsVals, states2, err := c.evalExpr(s.Rhs[0], s1)
-			if err != nil {
-				return nil, err
-			}
-			for j, s2 := range states2 {
-				resVal, err := c.applyBinary(opStr, s.Pos(), s, lhsVals[i], rhsVals[j], s2)
-				if err != nil {
-					return nil, err
-				}
-				if err := c.assignLHS(s.Lhs[0], resVal, s2); err != nil {
-					return nil, err
-				}
-				out = append(out, s2)
-			}
-		}
-		return out, nil
-	}
-
-	rhsValsList, statesAfter, err := c.evalExprList(s.Rhs, st)
+// execUpdate runs `lhs op= rhs`; a nil rhs means the constant 1.
+func (c *execCtx) execUpdate(node ast.Stmt, lhs ast.Expr, op string, rhs ast.Expr, st *state) ([]*state, error) {
+	targets, err := c.locate(lhs, st)
 	if err != nil {
 		return nil, err
 	}
-	for i, ns := range statesAfter {
-		rhsVals := rhsValsList[i]
-		if len(rhsVals) != len(s.Lhs) {
-			return nil, fmt.Errorf("%s: assignment arity mismatch (%d lhs vs %d rhs)", c.pkg.Fset.Position(s.Pos()), len(s.Lhs), len(rhsVals))
+	var out []*state
+	for _, t := range targets {
+		old, err := t.st.load(t.loc)
+		if err != nil {
+			return nil, c.errorf(node.Pos(), "%w", err)
 		}
-		for j, lhs := range s.Lhs {
-			if id, ok := lhs.(*ast.Ident); ok && id.Name == "_" {
-				continue
-			}
-			if s.Tok == token.DEFINE {
-				id := lhs.(*ast.Ident)
-				if obj, ok := c.pkg.Info.Defs[id].(*types.Var); ok {
-					ns.bind(obj, rhsVals[j].clone())
-					continue
-				}
-			}
-			if err := c.assignLHS(lhs, rhsVals[j].clone(), ns); err != nil {
+		var rhsVals []Value
+		states := []*state{t.st}
+		if rhs == nil {
+			rhsVals = []Value{{Kind: ValScalar, Type: old.Type, Expr: smt.Int64Const(1, old.Expr.Sort())}}
+		} else if rhsVals, states, err = c.evalExpr(rhs, t.st); err != nil {
+			return nil, err
+		}
+		for i, s := range states {
+			val, err := c.applyBinary(op, node.Pos(), node, old, rhsVals[i], s)
+			if err != nil {
 				return nil, err
 			}
+			if err := c.store(s, t.loc, val); err != nil {
+				return nil, c.errorf(node.Pos(), "%w", err)
+			}
+			out = append(out, s)
 		}
 	}
-	return statesAfter, nil
+	return out, nil
 }
 
-func (c *execCtx) assignLHS(lhs ast.Expr, val Value, st *state) error {
-	switch e := lhs.(type) {
-	case *ast.Ident:
-		if e.Name == "_" {
-			return nil
-		}
-		if obj, ok := c.pkg.Info.Uses[e].(*types.Var); ok {
-			st.setVar(obj, val)
-			return nil
-		}
-		if obj, ok := c.pkg.Info.Defs[e].(*types.Var); ok {
-			st.setVar(obj, val)
-			return nil
-		}
-		return fmt.Errorf("cannot assign to identifier %s", e.Name)
-
-	case *ast.StarExpr:
-		ptrVals, _, err := c.evalExpr(e.X, st)
-		if err != nil {
-			return err
-		}
-		if len(ptrVals) != 1 || ptrVals[0].Kind != ValPtr {
-			return fmt.Errorf("cannot dereference non-pointer on LHS")
-		}
-		st.heap[ptrVals[0].Addr] = val
-		return nil
-
-	case *ast.SelectorExpr:
-		addr, err := c.lvalueAddr(e.X, st)
-		if err != nil {
-			return err
-		}
-		base := st.heap[addr]
-		if base.Kind == ValPtr {
-			addr = base.Addr
-			base = st.heap[addr]
-		}
-		if base.Kind != ValStruct {
-			return fmt.Errorf("field assignment on non-struct")
-		}
-		updated := base.clone()
-		updated.Fields[e.Sel.Name] = val
-		st.heap[addr] = updated
-		return nil
-
-	case *ast.IndexExpr:
-		addr, err := c.lvalueAddr(e.X, st)
-		if err != nil {
-			return err
-		}
-		base := st.heap[addr]
-		if base.Kind != ValArray {
-			return fmt.Errorf("index assignment only supported on arrays")
-		}
-		idxVals, _, err := c.evalExpr(e.Index, st)
-		if err != nil {
-			return err
-		}
-		idx := idxVals[0].Expr
-		n := int64(len(base.Elems))
-		c.checkArrayBounds(e.Pos(), idx, n, st.pc)
-		updated := base.clone()
-		for i := 0; i < len(updated.Elems); i++ {
-			cond := smt.Eq(idx, smt.Int64Const(int64(i), idx.Sort()))
-			updated.Elems[i] = iteValue(cond, val, updated.Elems[i])
-		}
-		st.heap[addr] = updated
-		return nil
-
-	default:
-		return fmt.Errorf("%s: unsupported assignment target %T", c.pkg.Fset.Position(lhs.Pos()), lhs)
+func (c *execCtx) execAssign(s *ast.AssignStmt, st *state) ([]*state, error) {
+	if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+		return c.execUpdate(s, s.Lhs[0], strings.TrimSuffix(s.Tok.String(), "="), s.Rhs[0], st)
 	}
-}
 
-func (c *execCtx) lvalueAddr(expr ast.Expr, st *state) (int, error) {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		if obj, ok := c.pkg.Info.Uses[e].(*types.Var); ok {
-			if addr, exists := st.env[obj]; exists {
-				return addr, nil
+	// Go resolves index and pointer operands on the left before assigning anything.
+	type target struct {
+		define *types.Var
+		loc    loc
+		blank  bool
+	}
+	type pending struct {
+		targets []target
+		st      *state
+	}
+	cur := []pending{{st: st}}
+	for _, lhs := range s.Lhs {
+		id, isIdent := lhs.(*ast.Ident)
+		def, _ := c.pkg.Info.Defs[id].(*types.Var)
+		var next []pending
+		for _, p := range cur {
+			targets := p.targets[:len(p.targets):len(p.targets)]
+			if isIdent && (id.Name == "_" || def != nil) {
+				next = append(next, pending{append(targets, target{define: def, blank: id.Name == "_"}), p.st})
+				continue
+			}
+			ls, err := c.locate(lhs, p.st)
+			if err != nil {
+				return nil, err
+			}
+			for _, l := range ls {
+				next = append(next, pending{append(targets[:len(targets):len(targets)], target{loc: l.loc}), l.st})
 			}
 		}
-		return 0, fmt.Errorf("cannot take address of %s", e.Name)
-	case *ast.StarExpr:
-		vals, _, err := c.evalExpr(e.X, st)
-		if err != nil {
-			return 0, err
-		}
-		if len(vals) == 1 && vals[0].Kind == ValPtr {
-			return vals[0].Addr, nil
-		}
-		return 0, fmt.Errorf("dereference of non-pointer")
-	case *ast.ParenExpr:
-		return c.lvalueAddr(e.X, st)
-	default:
-		vals, _, err := c.evalExpr(expr, st)
-		if err != nil {
-			return 0, err
-		}
-		if len(vals) == 1 {
-			return st.alloc(vals[0]), nil
-		}
-		return 0, fmt.Errorf("cannot take address of %T", expr)
+		cur = next
 	}
+
+	var out []*state
+	for _, p := range cur {
+		rhs, states, err := c.evalExprList(s.Rhs, p.st)
+		if err != nil {
+			return nil, err
+		}
+		for i, ns := range states {
+			if len(rhs[i]) != len(s.Lhs) {
+				return nil, c.errorf(s.Pos(), "assignment arity mismatch (%d lhs vs %d rhs)", len(s.Lhs), len(rhs[i]))
+			}
+			for j, t := range p.targets {
+				switch {
+				case t.blank:
+				case t.define != nil:
+					c.bind(ns, t.define, rhs[i][j])
+				default:
+					if err := c.store(ns, t.loc, rhs[i][j]); err != nil {
+						return nil, c.errorf(s.Pos(), "%w", err)
+					}
+				}
+			}
+			out = append(out, ns)
+		}
+	}
+	return out, nil
 }
 
 func (c *execCtx) execSwitch(s *ast.SwitchStmt, st *state) ([]*state, error) {
@@ -752,76 +674,107 @@ func (c *execCtx) execSwitch(s *ast.SwitchStmt, st *state) ([]*state, error) {
 			return nil, err
 		}
 	}
-	var out []*state
-	for _, cst := range cur {
-		if !cst.active() {
-			out = append(out, cst)
-			continue
+	if s.Tag != nil {
+		if err := c.rejectInterface(s.Tag); err != nil {
+			return nil, err
 		}
-		var tagVals []Value
-		var tagStates []*state
+	}
+	clauses := make([]*ast.CaseClause, len(s.Body.List))
+	for i, stmt := range s.Body.List {
+		clauses[i] = stmt.(*ast.CaseClause)
+	}
+
+	var out []*state
+	runFrom := func(i int, states []*state) error {
+		for {
+			body := clauses[i].Body
+			falls := false
+			if n := len(body); n > 0 {
+				if br, ok := body[n-1].(*ast.BranchStmt); ok && br.Tok == token.FALLTHROUGH {
+					body, falls = body[:n-1], true
+				}
+			}
+			done, err := c.execStmts(body, states)
+			if err != nil {
+				return err
+			}
+			states = nil
+			for _, d := range done {
+				if falls && d.active() {
+					states = append(states, d)
+					continue
+				}
+				d.broke = false
+				out = append(out, d)
+			}
+			if len(states) == 0 {
+				return nil
+			}
+			i++
+		}
+	}
+
+	type tagged struct {
+		tag Value
+		st  *state
+	}
+	for _, cst := range cur {
+		rem := []tagged{{Value{Kind: ValScalar, Type: types.Typ[types.Bool], Expr: smt.BoolConst(true)}, cst}}
 		if s.Tag != nil {
-			var err error
-			tagVals, tagStates, err = c.evalExpr(s.Tag, cst)
+			vals, states, err := c.evalExpr(s.Tag, cst)
 			if err != nil {
 				return nil, err
 			}
-		} else {
-			tagVals = []Value{{Kind: ValScalar, Expr: smt.BoolConst(true)}}
-			tagStates = []*state{cst}
+			rem = nil
+			for i, ts := range states {
+				rem = append(rem, tagged{vals[i], ts})
+			}
 		}
-
-		for ti, ts := range tagStates {
-			tagVal := tagVals[ti]
-			rem := ts.clone()
-			var defaultClause *ast.CaseClause
-
-			for _, stmt := range s.Body.List {
-				cc := stmt.(*ast.CaseClause)
-				if cc.List == nil {
-					defaultClause = cc
-					continue
+		defaultIdx := -1
+		for ci, cc := range clauses {
+			if cc.List == nil {
+				defaultIdx = ci
+				continue
+			}
+			var taken []*state
+			for _, ce := range cc.List {
+				if err := c.rejectInterface(ce); err != nil {
+					return nil, err
 				}
-				var matchExprs []smt.Expr
-				for _, ce := range cc.List {
-					cv, _, err := c.evalExpr(ce, rem)
+				var next []tagged
+				for _, r := range rem {
+					vals, states, err := c.evalExpr(ce, r.st)
 					if err != nil {
 						return nil, err
 					}
-					eqVal, err := c.applyBinary("==", ce.Pos(), ce, tagVal, cv[0], rem)
-					if err != nil {
-						return nil, err
+					for i, cs := range states {
+						eq, err := c.applyBinary("==", ce.Pos(), ce, r.tag, vals[i], cs)
+						if err != nil {
+							return nil, err
+						}
+						yes, no := branch(cs, eq.Expr)
+						if yes != nil {
+							taken = append(taken, yes)
+						}
+						if no != nil {
+							next = append(next, tagged{r.tag, no})
+						}
 					}
-					matchExprs = append(matchExprs, eqVal.Expr)
 				}
-				caseCond := smt.Or(matchExprs...)
-
-				taken := rem.clone()
-				taken.pc = smt.And(taken.pc, caseCond)
-				bodyOut, err := c.execStmts(cc.Body, []*state{taken})
-				if err != nil {
-					return nil, err
-				}
-				for _, bs := range bodyOut {
-					bs.broke = false
-					out = append(out, bs)
-				}
-
-				rem.pc = smt.And(rem.pc, smt.Not(caseCond))
+				rem = next
 			}
-
-			if defaultClause != nil {
-				defOut, err := c.execStmts(defaultClause.Body, []*state{rem})
-				if err != nil {
-					return nil, err
-				}
-				for _, ds := range defOut {
-					ds.broke = false
-					out = append(out, ds)
-				}
-			} else {
-				out = append(out, rem)
+			if err := runFrom(ci, taken); err != nil {
+				return nil, err
 			}
+		}
+		var rest []*state
+		for _, r := range rem {
+			rest = append(rest, r.st)
+		}
+		if defaultIdx < 0 {
+			out = append(out, rest...)
+		} else if err := runFrom(defaultIdx, rest); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -841,107 +794,185 @@ func (c *execCtx) execStmts(stmts []ast.Stmt, states []*state) ([]*state, error)
 
 func (c *execCtx) execFor(s *ast.ForStmt, st *state) ([]*state, error) {
 	cur := []*state{st}
+	var loopVars []*types.Var
 	if s.Init != nil {
 		var err error
 		cur, err = c.execStmt(s.Init, cur)
 		if err != nil {
 			return nil, err
 		}
+		if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
+			for _, lhs := range as.Lhs {
+				if v, ok := c.pkg.Info.Defs[lhs.(*ast.Ident)].(*types.Var); ok && v.Name() != "_" {
+					loopVars = append(loopVars, v)
+				}
+			}
+		}
 	}
 
 	var exited []*state
-	for iter := 0; iter < c.v.cfg.MaxUnwind; iter++ {
-		if len(cur) == 0 {
-			break
-		}
-		var enterBody []*state
-		for _, cst := range cur {
-			if !cst.active() {
-				exited = append(exited, cst)
-				continue
-			}
-			if s.Cond == nil {
-				enterBody = append(enterBody, cst)
-				continue
-			}
-			condVals, condStates, err := c.evalExpr(s.Cond, cst)
-			if err != nil {
-				return nil, err
-			}
-			for i, cs := range condStates {
-				cond := condVals[i].Expr
-				if b, isConst := cond.BoolVal(); isConst {
-					if b {
-						enterBody = append(enterBody, cs)
-					} else {
-						exited = append(exited, cs)
-					}
-					continue
-				}
-				// Fork: loop continues vs loop exits.
-				contSt := cs.clone()
-				contSt.pc = smt.And(contSt.pc, cond)
-				enterBody = append(enterBody, contSt)
-
-				exitSt := cs.clone()
-				exitSt.pc = smt.And(exitSt.pc, smt.Not(cond))
-				exited = append(exited, exitSt)
-			}
-		}
-
-		if len(enterBody) == 0 {
-			cur = nil
-			break
-		}
-
-		afterBody, err := c.execBlock(s.Body, enterBody)
-		if err != nil {
-			return nil, err
-		}
-
-		var nextIter []*state
-		for _, bs := range afterBody {
-			if bs.returned || bs.terminated {
-				exited = append(exited, bs)
-				continue
-			}
-			if bs.broke {
-				bs.broke = false
-				exited = append(exited, bs)
-				continue
-			}
-			if bs.continued {
-				bs.continued = false
-			}
-			nextIter = append(nextIter, bs)
-		}
-
-		if s.Post != nil && len(nextIter) > 0 {
-			nextIter, err = c.execStmt(s.Post, nextIter)
-			if err != nil {
-				return nil, err
-			}
-		}
-		cur = nextIter
-	}
-
-	// Any states still in `cur` exceeded MaxUnwind.
-	if len(cur) > 0 {
-		c.res.UnwindExceeded = true
-		for _, rem := range cur {
-			if s.Cond != nil {
-				condVals, condStates, err := c.evalExpr(s.Cond, rem)
+	for iter := 0; len(cur) > 0; iter++ {
+		enter := cur
+		if s.Cond != nil {
+			enter = nil
+			for _, cst := range cur {
+				vals, states, err := c.evalExpr(s.Cond, cst)
 				if err != nil {
 					return nil, err
 				}
-				for i, cs := range condStates {
-					cs.pc = smt.And(cs.pc, smt.Not(condVals[i].Expr))
-					exited = append(exited, cs)
+				for i, cs := range states {
+					yes, no := branch(cs, vals[i].Expr)
+					if yes != nil {
+						enter = append(enter, yes)
+					}
+					if no != nil {
+						exited = append(exited, no)
+					}
 				}
 			}
 		}
+		if iter == c.v.cfg.MaxUnwind {
+			c.exceedUnwind(s.Pos(), enter)
+			break
+		}
+		next, done, err := c.execLoopBody(s.Body, enter)
+		if err != nil {
+			return nil, err
+		}
+		exited = append(exited, done...)
+
+		// Since Go 1.22 each iteration has its own copy of the loop variables.
+		for _, ns := range next {
+			for _, v := range loopVars {
+				ns.env[v] = ns.alloc(ns.heap[ns.env[v]])
+			}
+		}
+		if s.Post != nil {
+			if next, err = c.execStmt(s.Post, next); err != nil {
+				return nil, err
+			}
+		}
+		cur = next
+	}
+	return exited, nil
+}
+
+func (c *execCtx) execLoopBody(body *ast.BlockStmt, states []*state) (next, exited []*state, err error) {
+	after, err := c.execBlock(body, states)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, bs := range after {
+		if bs.returned || bs.terminated || bs.broke {
+			bs.broke = false
+			exited = append(exited, bs)
+			continue
+		}
+		bs.continued = false
+		next = append(next, bs)
+	}
+	return c.mergeStates(next), exited, nil
+}
+
+func (c *execCtx) exceedUnwind(pos token.Pos, states []*state) {
+	for _, s := range states {
+		c.addObligation(OblUnwind, pos, fmt.Sprintf("loop may exceed %d iterations (raise the unwinding bound or tighten preconditions)", c.v.cfg.MaxUnwind), s.pc)
+	}
+}
+
+// execRange unrolls `for k, v := range x` over integers and arrays.
+func (c *execCtx) execRange(s *ast.RangeStmt, st *state) ([]*state, error) {
+	xType := c.pkg.Info.Types[s.X].Type
+	_, isInt := machineSort(xType)
+	_, isArray := xType.Underlying().(*types.Array)
+	if !isInt && !isArray {
+		return nil, c.errorf(s.Pos(), "range over %s is not supported", xType)
+	}
+	xVals, xStates, err := c.evalExpr(s.X, st)
+	if err != nil {
+		return nil, err
 	}
 
+	assign := func(states []*state, lhs ast.Expr, val Value) ([]*state, error) {
+		id, isIdent := lhs.(*ast.Ident)
+		if lhs == nil || isIdent && id.Name == "_" {
+			return states, nil
+		}
+		var out []*state
+		for _, cs := range states {
+			if def, ok := c.pkg.Info.Defs[id].(*types.Var); isIdent && ok {
+				c.bind(cs, def, val)
+				out = append(out, cs)
+				continue
+			}
+			ls, err := c.locate(lhs, cs)
+			if err != nil {
+				return nil, err
+			}
+			for _, l := range ls {
+				if err := c.store(l.st, l.loc, val); err != nil {
+					return nil, c.errorf(s.Pos(), "%w", err)
+				}
+				out = append(out, l.st)
+			}
+		}
+		return out, nil
+	}
+
+	var exited []*state
+	for xi, xs := range xStates {
+		x := xVals[xi]
+		keyType := types.Type(types.Typ[types.Int])
+		if isInt {
+			keyType = x.Type
+		}
+		sort, _ := c.goTypeToSort(keyType)
+		cur := []*state{xs}
+		for k := 0; len(cur) > 0; k++ {
+			if isArray && k == len(x.Elems) {
+				exited = append(exited, cur...)
+				break
+			}
+			enter := cur
+			if isInt {
+				more := smt.BoolConst(false)
+				if sort.Fits(int64(k)) {
+					if more, err = smt.BinaryOp("<", smt.Int64Const(int64(k), sort), x.Expr); err != nil {
+						return nil, c.errorf(s.Pos(), "%w", err)
+					}
+				}
+				enter = nil
+				for _, cs := range cur {
+					yes, no := branch(cs, more)
+					if yes != nil {
+						enter = append(enter, yes)
+					}
+					if no != nil {
+						exited = append(exited, no)
+					}
+				}
+				if k == c.v.cfg.MaxUnwind {
+					c.exceedUnwind(s.Pos(), enter)
+					break
+				}
+			}
+			key := Value{Kind: ValScalar, Type: keyType, Expr: smt.Int64Const(int64(k), sort)}
+			if enter, err = assign(enter, s.Key, key); err != nil {
+				return nil, err
+			}
+			if isArray {
+				if enter, err = assign(enter, s.Value, x.Elems[k]); err != nil {
+					return nil, err
+				}
+			}
+			next, done, err := c.execLoopBody(s.Body, enter)
+			if err != nil {
+				return nil, err
+			}
+			exited = append(exited, done...)
+			cur = next
+		}
+	}
 	return exited, nil
 }
 
@@ -1016,11 +1047,11 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 		obj := c.pkg.Info.Uses[e]
 		switch o := obj.(type) {
 		case *types.Var:
-			v, err := st.getVar(o)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", c.pkg.Fset.Position(e.Pos()), err)
+			addr, ok := st.env[o]
+			if !ok {
+				return nil, nil, c.errorf(e.Pos(), "%s is not a local variable (package-level state is not supported)", e.Name)
 			}
-			return []Value{v}, []*state{st}, nil
+			return []Value{st.heap[addr]}, []*state{st}, nil
 		case *types.Const:
 			v, err := c.constToValue(o.Val(), o.Type())
 			if err != nil {
@@ -1033,12 +1064,17 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
-			addr, err := c.lvalueAddr(e.X, st)
+			ls, err := c.locate(e.X, st)
 			if err != nil {
 				return nil, nil, err
 			}
 			t := c.pkg.Info.Types[e].Type
-			return []Value{{Kind: ValPtr, Type: t, Addr: addr}}, []*state{st}, nil
+			vals := make([]Value, len(ls))
+			states := make([]*state, len(ls))
+			for i, l := range ls {
+				vals[i], states[i] = ptrTo(l.loc, t), l.st
+			}
+			return vals, states, nil
 		}
 		vals, states, err := c.evalExpr(e.X, st)
 		if err != nil {
@@ -1046,6 +1082,12 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 		}
 		outVals := make([]Value, len(vals))
 		for i, v := range vals {
+			if e.Op == token.SUB && c.v.cfg.CheckOverflow {
+				zero := smt.Int64Const(0, v.Expr.Sort())
+				if noOv, ok := smt.NoOverflow("-", zero, v.Expr); ok {
+					c.addObligation(OblSafety, e.Pos(), fmt.Sprintf("arithmetic overflow in %s", c.nodeSource(e)), smt.And(states[i].pc, smt.Not(noOv)))
+				}
+			}
 			res, err := smt.UnaryOp(e.Op.String(), v.Expr)
 			if err != nil {
 				return nil, nil, fmt.Errorf("%s: %w", c.pkg.Fset.Position(e.Pos()), err)
@@ -1055,18 +1097,7 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 		return outVals, states, nil
 
 	case *ast.StarExpr:
-		vals, states, err := c.evalExpr(e.X, st)
-		if err != nil {
-			return nil, nil, err
-		}
-		outVals := make([]Value, len(vals))
-		for i, v := range vals {
-			if v.Kind != ValPtr {
-				return nil, nil, fmt.Errorf("%s: dereference of non-pointer", c.pkg.Fset.Position(e.Pos()))
-			}
-			outVals[i] = states[i].heap[v.Addr]
-		}
-		return outVals, states, nil
+		return c.loadAll(e, st)
 
 	case *ast.BinaryExpr:
 		return c.evalBinary(e, st)
@@ -1082,55 +1113,14 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 				return []Value{v}, []*state{st}, nil
 			}
 		}
-		vals, states, err := c.evalExpr(e.X, st)
-		if err != nil {
-			return nil, nil, err
+		sel, ok := c.pkg.Info.Selections[e]
+		if !ok || sel.Kind() != types.FieldVal {
+			return nil, nil, c.errorf(e.Pos(), "unsupported selector %s", c.nodeSource(e))
 		}
-		outVals := make([]Value, len(vals))
-		for i, v := range vals {
-			if v.Kind == ValPtr {
-				v = states[i].heap[v.Addr]
-			}
-			if v.Kind != ValStruct {
-				return nil, nil, fmt.Errorf("%s: field selection .%s on non-struct", c.pkg.Fset.Position(e.Pos()), e.Sel.Name)
-			}
-			fv, ok := v.Fields[e.Sel.Name]
-			if !ok {
-				return nil, nil, fmt.Errorf("%s: struct has no field %s", c.pkg.Fset.Position(e.Pos()), e.Sel.Name)
-			}
-			outVals[i] = fv
-		}
-		return outVals, states, nil
+		return c.loadAll(e, st)
 
 	case *ast.IndexExpr:
-		baseVals, states1, err := c.evalExpr(e.X, st)
-		if err != nil {
-			return nil, nil, err
-		}
-		var outVals []Value
-		var outStates []*state
-		for i, s1 := range states1 {
-			idxVals, states2, err := c.evalExpr(e.Index, s1)
-			if err != nil {
-				return nil, nil, err
-			}
-			for j, s2 := range states2 {
-				base := baseVals[i]
-				if base.Kind != ValArray {
-					return nil, nil, fmt.Errorf("%s: indexing only supported on fixed-size arrays", c.pkg.Fset.Position(e.Pos()))
-				}
-				idx := idxVals[j].Expr
-				c.checkArrayBounds(e.Pos(), idx, int64(len(base.Elems)), s2.pc)
-				res := base.Elems[0]
-				for k := 1; k < len(base.Elems); k++ {
-					cond := smt.Eq(idx, smt.Int64Const(int64(k), idx.Sort()))
-					res = iteValue(cond, base.Elems[k], res)
-				}
-				outVals = append(outVals, res)
-				outStates = append(outStates, s2)
-			}
-		}
-		return outVals, outStates, nil
+		return c.loadAll(e, st)
 
 	case *ast.CompositeLit:
 		return c.evalCompositeLit(e, st)
@@ -1143,7 +1133,39 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 	}
 }
 
+// loadAll reads a location. Selections on non-addressable values (such as call
+// results) are read from a temporary.
+func (c *execCtx) loadAll(expr ast.Expr, st *state) ([]Value, []*state, error) {
+	ls, err := c.locate(expr, st)
+	if err != nil {
+		return nil, nil, err
+	}
+	vals := make([]Value, len(ls))
+	states := make([]*state, len(ls))
+	for i, l := range ls {
+		if vals[i], err = l.st.load(l.loc); err != nil {
+			return nil, nil, c.errorf(expr.Pos(), "%w", err)
+		}
+		states[i] = l.st
+	}
+	return vals, states, nil
+}
+
+// rejectInterface refuses comparisons whose dynamic types are not modelled.
+func (c *execCtx) rejectInterface(e ast.Expr) error {
+	t := c.pkg.Info.Types[e].Type
+	if _, isParam := types.Unalias(t).(*types.TypeParam); t != nil && !isParam && types.IsInterface(t) {
+		return c.errorf(e.Pos(), "comparing interface values is not supported")
+	}
+	return nil
+}
+
 func (c *execCtx) evalBinary(e *ast.BinaryExpr, st *state) ([]Value, []*state, error) {
+	for _, x := range []ast.Expr{e.X, e.Y} {
+		if err := c.rejectInterface(x); err != nil {
+			return nil, nil, err
+		}
+	}
 	lhsVals, states1, err := c.evalExpr(e.X, st)
 	if err != nil {
 		return nil, nil, err
@@ -1170,25 +1192,38 @@ func (c *execCtx) evalBinary(e *ast.BinaryExpr, st *state) ([]Value, []*state, e
 				continue
 			}
 
-			savedPC := s1.pc
-			if e.Op == token.LAND {
-				s1.pc = smt.And(savedPC, lhs.Expr)
-			} else {
-				s1.pc = smt.And(savedPC, smt.Not(lhs.Expr))
+			saved := s1.pc
+			evalWhen, skipWhen := lhs.Expr, smt.Not(lhs.Expr)
+			if e.Op == token.LOR {
+				evalWhen, skipWhen = skipWhen, evalWhen
 			}
-			rhsVals, states2, err := c.evalExpr(e.Y, s1)
+			rhsSt := s1.clone()
+			rhsSt.pc = smt.And(saved, evalWhen)
+			entryPC := rhsSt.pc
+			rhsVals, states2, err := c.evalExpr(e.Y, rhsSt)
 			if err != nil {
 				return nil, nil, err
 			}
-			for j, s2 := range states2 {
-				s2.pc = savedPC
-				comb, err := smt.BinaryOp(e.Op.String(), lhs.Expr, rhsVals[j].Expr)
+			// Calls return new states, so an unchanged state had no effects and needs no fork.
+			if len(states2) == 1 && states2[0] == rhsSt {
+				if rhsSt.pc.SMT() == entryPC.SMT() {
+					rhsSt.pc = saved
+				} else {
+					rhsSt.pc = smt.And(saved, smt.Or(skipWhen, rhsSt.pc))
+				}
+				comb, err := smt.BinaryOp(e.Op.String(), lhs.Expr, rhsVals[0].Expr)
 				if err != nil {
 					return nil, nil, err
 				}
 				outVals = append(outVals, Value{Kind: ValScalar, Type: types.Typ[types.Bool], Expr: comb})
-				outStates = append(outStates, s2)
+				outStates = append(outStates, rhsSt)
+				continue
 			}
+			s1.pc = smt.And(saved, skipWhen)
+			skipped := Value{Kind: ValScalar, Type: types.Typ[types.Bool], Expr: smt.BoolConst(e.Op == token.LOR)}
+			vals, states := c.mergeResults(append([]Value{skipped}, rhsVals...), append([]*state{s1}, states2...))
+			outVals = append(outVals, vals...)
+			outStates = append(outStates, states...)
 			continue
 		}
 
@@ -1209,38 +1244,63 @@ func (c *execCtx) evalBinary(e *ast.BinaryExpr, st *state) ([]Value, []*state, e
 }
 
 func (c *execCtx) applyBinary(op string, pos token.Pos, node ast.Node, lhs, rhs Value, st *state) (Value, error) {
-	// Struct equality/inequality.
-	if lhs.Kind == ValStruct && rhs.Kind == ValStruct && (op == "==" || op == "!=") {
-		var eqs []smt.Expr
-		for k, lv := range lhs.Fields {
-			rv := rhs.Fields[k]
-			feq, err := c.applyBinary("==", pos, node, lv, rv, st)
+	if op == "!=" {
+		eq, err := c.applyBinary("==", pos, node, lhs, rhs, st)
+		eq.Expr = smt.Not(eq.Expr)
+		return eq, err
+	}
+	if op == "==" && lhs.Kind != ValScalar {
+		isPtr := func(v Value) bool { return v.Kind == ValPtr || v.Kind == ValNil }
+		var eq smt.Expr
+		var pairs [][2]Value
+		switch {
+		case isPtr(lhs) && isPtr(rhs):
+			eq = ptrEq(lhs, rhs)
+		case lhs.Kind == ValStruct && rhs.Kind == ValStruct:
+			for _, name := range fieldNames(lhs) {
+				if name != "_" {
+					pairs = append(pairs, [2]Value{lhs.Fields[name], rhs.Fields[name]})
+				}
+			}
+			eq = smt.BoolConst(true)
+		case lhs.Kind == ValArray && rhs.Kind == ValArray:
+			for i := range lhs.Elems {
+				pairs = append(pairs, [2]Value{lhs.Elems[i], rhs.Elems[i]})
+			}
+			eq = smt.BoolConst(true)
+		default:
+			return Value{}, c.errorf(pos, "unsupported comparison in %s", c.nodeSource(node))
+		}
+		for _, p := range pairs {
+			v, err := c.applyBinary("==", pos, node, p[0], p[1], st)
 			if err != nil {
 				return Value{}, err
 			}
-			eqs = append(eqs, feq.Expr)
+			eq = smt.And(eq, v.Expr)
 		}
-		allEq := smt.And(eqs...)
-		if op == "!=" {
-			allEq = smt.Not(allEq)
-		}
-		return Value{Kind: ValScalar, Type: types.Typ[types.Bool], Expr: allEq}, nil
+		return Value{Kind: ValScalar, Type: types.Typ[types.Bool], Expr: eq}, nil
 	}
 
 	if lhs.Kind != ValScalar || rhs.Kind != ValScalar {
-		return Value{}, fmt.Errorf("%s: unsupported binary op %s on %v and %v", c.pkg.Fset.Position(pos), op, lhs.Kind, rhs.Kind)
+		return Value{}, c.errorf(pos, "unsupported operands in %s", c.nodeSource(node))
 	}
 
 	// Division/remainder by zero safety check.
 	if op == "/" || op == "%" {
 		zero := smt.Int64Const(0, rhs.Expr.Sort())
-		c.addObligation(OblSafety, pos, fmt.Sprintf("division by zero in %s", c.nodeSource(node)), st.pc, smt.Neq(rhs.Expr, zero))
+		c.require(st, pos, fmt.Sprintf("division by zero in %s", c.nodeSource(node)), smt.Neq(rhs.Expr, zero))
+	}
+	if (op == "<<" || op == ">>") && rhs.Expr.Sort().Signed {
+		nonNeg, err := smt.BinaryOp(">=", rhs.Expr, smt.Int64Const(0, rhs.Expr.Sort()))
+		if err != nil {
+			return Value{}, c.errorf(pos, "%w", err)
+		}
+		c.require(st, pos, fmt.Sprintf("negative shift count in %s", c.nodeSource(node)), nonNeg)
 	}
 
-	// Optional overflow check for +, -, *.
-	if c.v.cfg.CheckOverflow && (op == "+" || op == "-" || op == "*") {
+	if c.v.cfg.CheckOverflow {
 		if noOv, ok := smt.NoOverflow(op, lhs.Expr, rhs.Expr); ok {
-			c.addObligation(OblSafety, pos, fmt.Sprintf("arithmetic overflow in %s", c.nodeSource(node)), st.pc, noOv)
+			c.addObligation(OblSafety, pos, fmt.Sprintf("arithmetic overflow in %s", c.nodeSource(node)), smt.And(st.pc, smt.Not(noOv)))
 		}
 	}
 
@@ -1283,8 +1343,7 @@ func (c *execCtx) evalCompositeLit(e *ast.CompositeLit, st *state) ([]Value, []*
 					return nil, nil, err
 				}
 				for j, ns := range ss {
-					cv := curVals[i].clone()
-					cv.Fields[fieldName] = vs[j]
+					cv := curVals[i].withField(fieldName, vs[j])
 					nextVals = append(nextVals, cv)
 					nextStates = append(nextStates, ns)
 				}
@@ -1297,8 +1356,9 @@ func (c *execCtx) evalCompositeLit(e *ast.CompositeLit, st *state) ([]Value, []*
 	case *types.Array:
 		curVals := []Value{zv}
 		curStates := []*state{st}
-		for idx, elt := range e.Elts {
-			elemIdx := idx
+		nextIdx := 0
+		for _, elt := range e.Elts {
+			elemIdx := nextIdx
 			valExpr := elt
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				tv := c.pkg.Info.Types[kv.Key]
@@ -1306,6 +1366,7 @@ func (c *execCtx) evalCompositeLit(e *ast.CompositeLit, st *state) ([]Value, []*
 				elemIdx = int(k64)
 				valExpr = kv.Value
 			}
+			nextIdx = elemIdx + 1
 			var nextVals []Value
 			var nextStates []*state
 			for i, cst := range curStates {
@@ -1314,7 +1375,8 @@ func (c *execCtx) evalCompositeLit(e *ast.CompositeLit, st *state) ([]Value, []*
 					return nil, nil, err
 				}
 				for j, ns := range ss {
-					cv := curVals[i].clone()
+					cv := curVals[i]
+					cv.Elems = append([]Value(nil), cv.Elems...)
 					cv.Elems[elemIdx] = vs[j]
 					nextVals = append(nextVals, cv)
 					nextStates = append(nextStates, ns)
@@ -1342,8 +1404,15 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 		if err != nil {
 			return nil, nil, err
 		}
+		srcSort, _ := machineSort(c.pkg.Info.Types[call.Args[0]].Type)
+		if dst, isInt := machineSort(dstType); isInt && c.v.cfg.MathInts && !contains(dst, srcSort) {
+			return nil, nil, c.errorf(call.Pos(), "conversion %s can lose information and is not supported with mathematical integers", c.nodeSource(call))
+		}
 		out := make([]Value, len(argVals))
 		for i, v := range argVals {
+			if v.Kind != ValScalar {
+				return nil, nil, c.errorf(call.Pos(), "unsupported conversion %s", c.nodeSource(call))
+			}
 			out[i] = Value{
 				Kind: ValScalar,
 				Type: dstType,
@@ -1367,7 +1436,7 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 	}
 
 	// 4. Intercept `proof` package primitives!
-	if calleeFunc.Pkg() != nil && calleeFunc.Pkg().Name() == "proof" {
+	if isPrimitive(calleeFunc) {
 		switch calleeFunc.Name() {
 		case "Requires", "Assume":
 			argVals, states, err := c.evalExpr(call.Args[0], st)
@@ -1386,7 +1455,7 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 			}
 			msg := c.nodeSource(call.Args[0])
 			for i, ns := range states {
-				c.addObligation(OblAssert, call.Pos(), msg, ns.pc, argVals[i].Expr)
+				c.addObligation(OblAssert, call.Pos(), msg, smt.And(ns.pc, smt.Not(argVals[i].Expr)))
 			}
 			return make([]Value, len(states)), states, nil
 
@@ -1397,13 +1466,18 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 			}
 			msg := c.nodeSource(call.Args[0])
 			for i, ns := range states {
-				c.addObligation(OblCover, call.Pos(), msg, ns.pc, argVals[i].Expr)
+				c.addObligation(OblCover, call.Pos(), msg, smt.And(ns.pc, argVals[i].Expr))
 			}
 			return make([]Value, len(states)), states, nil
 
 		case "Any":
 			retType := c.pkg.Info.Types[call].Type
-			val, err := c.freshSymbolic("any", fmt.Sprintf("any@%d", c.pkg.Fset.Position(call.Pos()).Line), retType)
+			display := fmt.Sprintf("any@%d", c.pkg.Fset.Position(call.Pos()).Line)
+			c.used[display]++
+			if n := c.used[display]; n > 1 {
+				display = fmt.Sprintf("%s#%d", display, n)
+			}
+			val, err := c.freshSymbolic("any", display, retType)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1412,44 +1486,21 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 	}
 
 	// 5. Inline user-defined function or method!
-	decl, ok := c.pkg.Funcs[calleeFunc]
+	decl, ok := c.pkg.Funcs[calleeFunc.Origin()]
 	if !ok {
 		return nil, nil, fmt.Errorf("%s: function %s has no available body to verify", c.pkg.Fset.Position(call.Pos()), calleeFunc.FullName())
 	}
-	if c.callDepth >= 32 {
-		return nil, nil, fmt.Errorf("%s: maximum call depth exceeded calling %s", c.pkg.Fset.Position(call.Pos()), calleeFunc.Name())
+	if calleeFunc.Type().(*types.Signature).Variadic() {
+		return nil, nil, c.errorf(call.Pos(), "variadic function %s is not supported", calleeFunc.Name())
 	}
 
-	// Evaluate receiver (if method) and arguments.
-	var recvVal *Value
 	curStates := []*state{st}
 	var recvVals []Value
 	if recvExpr != nil {
-		sig := calleeFunc.Type().(*types.Signature)
-		wantPtr := false
-		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
-			wantPtr = true
-		}
-		exprType := c.pkg.Info.Types[recvExpr].Type
-		_, hasPtr := exprType.(*types.Pointer)
-
-		if wantPtr && !hasPtr {
-			addr, err := c.lvalueAddr(recvExpr, st)
-			if err != nil {
-				return nil, nil, err
-			}
-			recvVals = []Value{{Kind: ValPtr, Type: sig.Recv().Type(), Addr: addr}}
-		} else {
-			var err error
-			recvVals, curStates, err = c.evalExpr(recvExpr, st)
-			if err != nil {
-				return nil, nil, err
-			}
-			if !wantPtr && hasPtr {
-				for i := range recvVals {
-					recvVals[i] = curStates[i].heap[recvVals[i].Addr]
-				}
-			}
+		var err error
+		recvVals, curStates, err = c.evalReceiver(call.Fun, recvExpr, calleeFunc, st)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
@@ -1457,9 +1508,9 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 	var outStates []*state
 
 	for ri, cs := range curStates {
+		var recvVal *Value
 		if recvVals != nil {
-			rv := recvVals[ri]
-			recvVal = &rv
+			recvVal = &recvVals[ri]
 		}
 		var argLists [][]Value
 		var argStates []*state
@@ -1475,6 +1526,13 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 		}
 
 		for ai, as := range argStates {
+			ok, err := c.enterCall(call.Pos(), decl, as)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ok {
+				continue
+			}
 			retVals, retStates, err := c.inlineCall(decl, recvVal, argLists[ai], as)
 			if err != nil {
 				return nil, nil, err
@@ -1487,9 +1545,80 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 	return outVals, outStates, nil
 }
 
+// evalReceiver evaluates a method receiver, following embedded fields and
+// taking the address or dereferencing as the method requires.
+func (c *execCtx) evalReceiver(fun, recv ast.Expr, callee *types.Func, st *state) ([]Value, []*state, error) {
+	sel := c.pkg.Info.Selections[ast.Unparen(fun).(*ast.SelectorExpr)]
+	if sel.Kind() != types.MethodVal {
+		return nil, nil, c.errorf(fun.Pos(), "method expressions are not supported")
+	}
+	recvType := callee.Type().(*types.Signature).Recv().Type()
+	embedded := sel.Index()[:len(sel.Index())-1]
+	wantPtr := isPointer(recvType)
+	t := c.pkg.Info.Types[recv].Type
+
+	if len(embedded) == 0 && wantPtr == isPointer(t) {
+		return c.evalExpr(recv, st)
+	}
+	ls, err := c.locateBase(recv, st)
+	if err != nil {
+		return nil, nil, err
+	}
+	fieldType := elemType(t)
+	if ls, err = c.walkFields(recv.Pos(), ls, fieldType, embedded); err != nil {
+		return nil, nil, err
+	}
+	for _, i := range embedded {
+		fieldType = elemType(fieldType).Underlying().(*types.Struct).Field(i).Type()
+	}
+	holdsPtr := len(embedded) > 0 && isPointer(fieldType)
+
+	var vals []Value
+	var states []*state
+	for _, l := range ls {
+		v := ptrTo(l.loc, recvType)
+		if holdsPtr || !wantPtr {
+			if v, err = l.st.load(l.loc); err != nil {
+				return nil, nil, c.errorf(recv.Pos(), "%w", err)
+			}
+		}
+		if holdsPtr && !wantPtr {
+			target, ok, err := c.deref(recv.Pos(), v, l.st)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ok {
+				continue
+			}
+			if v, err = l.st.load(target); err != nil {
+				return nil, nil, c.errorf(recv.Pos(), "%w", err)
+			}
+		}
+		vals = append(vals, v)
+		states = append(states, l.st)
+	}
+	return vals, states, nil
+}
+
+// enterCall reports whether st may call decl. Recursive calls are pruned by
+// the solver so that recursion guarded by preconditions terminates.
+func (c *execCtx) enterCall(pos token.Pos, decl *ast.FuncDecl, st *state) (bool, error) {
+	if !slices.Contains(c.callStack, decl) {
+		return true, nil
+	}
+	if ok, err := c.feasible(st); err != nil || !ok {
+		return false, err
+	}
+	if len(c.callStack) >= maxCallDepth {
+		c.addObligation(OblUnwind, pos, fmt.Sprintf("recursion may exceed depth %d", maxCallDepth), st.pc)
+		return false, nil
+	}
+	return true, nil
+}
+
 func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, callerState *state) ([]Value, []*state, error) {
-	c.callDepth++
-	defer func() { c.callDepth-- }()
+	c.callStack = append(c.callStack, decl)
+	defer func() { c.callStack = c.callStack[:len(c.callStack)-1] }()
 
 	// Save caller's lexical environment and control-flow flags; share heap & pc.
 	savedEnv := callerState.env
@@ -1505,7 +1634,7 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 		for _, field := range decl.Recv.List {
 			for _, name := range field.Names {
 				if obj, ok := c.pkg.Info.Defs[name].(*types.Var); ok {
-					calleeState.bind(obj, recvVal.clone())
+					c.bind(calleeState, obj, *recvVal)
 				}
 			}
 		}
@@ -1521,7 +1650,7 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 			}
 			for _, name := range field.Names {
 				if obj, ok := c.pkg.Info.Defs[name].(*types.Var); ok {
-					calleeState.bind(obj, args[argIdx].clone())
+					c.bind(calleeState, obj, args[argIdx])
 				}
 				argIdx++
 			}
@@ -1538,7 +1667,7 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 					if err != nil {
 						return nil, nil, err
 					}
-					calleeState.bind(obj, zv)
+					c.bind(calleeState, obj, zv)
 					namedReturns = append(namedReturns, obj)
 				}
 			}
@@ -1564,8 +1693,7 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 		} else if len(namedReturns) > 0 {
 			items := make([]Value, len(namedReturns))
 			for i, nr := range namedReturns {
-				v, _ := es.getVar(nr)
-				items[i] = v
+				items[i] = es.heap[es.env[nr]]
 			}
 			if len(items) == 1 {
 				rv = items[0]
@@ -1575,11 +1703,8 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 		}
 
 		// Restore caller's lexical environment while keeping updated heap & pc.
-		ns := es.clone()
-		ns.env = make(map[*types.Var]int, len(savedEnv))
-		for k, v := range savedEnv {
-			ns.env[k] = v
-		}
+		ns := es
+		ns.env = maps.Clone(savedEnv)
 		ns.returned = false
 		ns.retVals = nil
 		ns.broke = false
@@ -1589,11 +1714,26 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 		outStates = append(outStates, ns)
 	}
 
+	outVals, outStates = c.mergeResults(outVals, outStates)
 	return outVals, outStates, nil
 }
 
+// contains reports whether every value of src is representable in dst.
+func contains(dst, src smt.Sort) bool {
+	dlo, dhi := dst.Range()
+	slo, shi := src.Range()
+	return dlo.Cmp(slo) <= 0 && dhi.Cmp(shi) >= 0
+}
+
+// proofPath is the import path of the root package, derived so renaming the module keeps working.
+var proofPath = strings.TrimSuffix(reflect.TypeFor[Verifier]().PkgPath(), "/internal/verifier")
+
+func isPrimitive(fn *types.Func) bool {
+	return fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == proofPath
+}
+
 func (c *execCtx) resolveCallee(fun ast.Expr) (*types.Func, ast.Expr) {
-	switch f := fun.(type) {
+	switch f := ast.Unparen(fun).(type) {
 	case *ast.Ident:
 		if fn, ok := c.pkg.Info.Uses[f].(*types.Func); ok {
 			return fn, nil
@@ -1619,7 +1759,7 @@ func (c *execCtx) resolveCallee(fun ast.Expr) (*types.Func, ast.Expr) {
 func (c *execCtx) evalBuiltin(name string, call *ast.CallExpr, st *state) ([]Value, []*state, error) {
 	switch name {
 	case "panic":
-		c.addObligation(OblSafety, call.Pos(), fmt.Sprintf("reachable %s", c.nodeSource(call)), st.pc, smt.BoolConst(false))
+		c.addObligation(OblSafety, call.Pos(), fmt.Sprintf("reachable %s", c.nodeSource(call)), st.pc)
 		st.terminated = true
 		return []Value{{}}, []*state{st}, nil
 
@@ -1666,18 +1806,13 @@ func (c *execCtx) evalBuiltin(name string, call *ast.CallExpr, st *state) ([]Val
 	}
 }
 
-func (c *execCtx) checkArrayBounds(pos token.Pos, idx smt.Expr, length int64, pc smt.Expr) {
-	zero := smt.Int64Const(0, idx.Sort())
-	n := smt.Int64Const(length, idx.Sort())
-	ge0, _ := smt.BinaryOp(">=", idx, zero)
-	ltN, _ := smt.BinaryOp("<", idx, n)
-	c.addObligation(OblSafety, pos, fmt.Sprintf("array index out of bounds (len=%d)", length), pc, smt.And(ge0, ltN))
-}
-
 func (c *execCtx) constToValue(val constant.Value, t types.Type) (Value, error) {
 	sort, ok := c.goTypeToSort(t)
 	if !ok {
 		return Value{}, fmt.Errorf("unsupported constant type %s", t)
+	}
+	if sort.Kind != smt.SortBool {
+		val = constant.ToInt(val)
 	}
 	switch val.Kind() {
 	case constant.Bool:
@@ -1691,26 +1826,5 @@ func (c *execCtx) constToValue(val constant.Value, t types.Type) (Value, error) 
 		return Value{Kind: ValScalar, Type: t, Expr: smt.IntConst(bi, sort)}, nil
 	default:
 		return Value{}, fmt.Errorf("unsupported constant kind %v", val.Kind())
-	}
-}
-
-func iteValue(cond smt.Expr, thenV, elseV Value) Value {
-	switch thenV.Kind {
-	case ValScalar:
-		return Value{Kind: ValScalar, Type: thenV.Type, Expr: smt.Ite(cond, thenV.Expr, elseV.Expr)}
-	case ValStruct:
-		fields := make(map[string]Value, len(thenV.Fields))
-		for k, tv := range thenV.Fields {
-			fields[k] = iteValue(cond, tv, elseV.Fields[k])
-		}
-		return Value{Kind: ValStruct, Type: thenV.Type, Fields: fields}
-	case ValArray:
-		elems := make([]Value, len(thenV.Elems))
-		for i := range thenV.Elems {
-			elems[i] = iteValue(cond, thenV.Elems[i], elseV.Elems[i])
-		}
-		return Value{Kind: ValArray, Type: thenV.Type, Elems: elems}
-	default:
-		return thenV
 	}
 }
