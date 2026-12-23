@@ -93,6 +93,7 @@ func (c *execCtx) freshTime(smtBase, display string, t types.Type) (Value, error
 	sort := c.timeSort()
 	name := c.uniqueName(smtBase)
 	c.decls = append(c.decls, smt.Decl{Name: name, DisplayName: display, Sort: sort, Format: formatInstant})
+	c.times[name] = true
 	x := smt.Var(name, sort)
 	lo, err := smt.BinaryOp(">=", x, smt.IntConst(new(big.Int).Neg(maxInstant), sort))
 	if err != nil {
@@ -127,6 +128,7 @@ func (c *execCtx) evalStd(call *ast.CallExpr, callee *types.Func, recv ast.Expr,
 	name := callee.FullName()
 	switch name {
 	case "time.Now": // any instant: successive readings are not assumed to be ordered
+		c.nondeterministic = true
 		line := c.pkg.Fset.Position(call.Pos()).Line
 		v, err := c.freshTime("now", c.uniqueDisplay(fmt.Sprintf("now@%d", line)), callee.Type().(*types.Signature).Results().At(0).Type())
 		return []Value{v}, []*state{st}, true, err
@@ -165,6 +167,9 @@ func (c *execCtx) evalStd(call *ast.CallExpr, callee *types.Func, recv ast.Expr,
 			}
 			if err != nil {
 				return nil, nil, true, c.errorf(call.Pos(), "%s: %w", c.nodeSource(call), err)
+			}
+			if name == "errors.New" || name == "fmt.Errorf" {
+				c.created = append(c.created, createdError{c.lastError, call.Pos(), argLists[j]})
 			}
 			vals = append(vals, v)
 			states = append(states, as)

@@ -22,15 +22,17 @@ const (
 	MutantCaught       MutantStatus = iota
 	MutantMissed                    // every proof still passes
 	MutantInconclusive              // the solver gave up or the change is not supported
+	MutantHarmless                  // proven to behave exactly like the original
 )
 
 // Mutant is one bug planted in production code reached by a proof.
 type Mutant struct {
-	Pos      token.Position
-	Func     string
-	From, To string
-	Status   MutantStatus
-	CaughtBy string // proof that failed
+	Pos        token.Position
+	Func       string
+	From, To   string
+	Status     MutantStatus
+	CaughtBy   string      // proof that failed
+	Difference *Difference // for missed bugs, an input that shows the change, if one was found
 
 	decl  *ast.FuncDecl
 	apply func() (undo func())
@@ -71,6 +73,12 @@ func (v *Verifier) Mutate(pkg *loader.LoadedPackage, filter func(string) bool) *
 		ast.Inspect(decl.Body, m.visit)
 		for _, mut := range m.mutants {
 			v.runMutant(pkg, mut, fastest, proofs)
+			if mut.Status == MutantMissed {
+				var harmless bool
+				if mut.Difference, harmless = v.compare(pkg, mut); harmless {
+					mut.Status = MutantHarmless
+				}
+			}
 			report.Mutants = append(report.Mutants, mut)
 		}
 	}

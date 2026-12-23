@@ -58,16 +58,8 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 		reached: make(map[*ast.FuncDecl]bool),
 	}
 
-	ctx := &execCtx{
-		v:         v,
-		pkg:       pkg,
-		used:      make(map[string]int),
-		shared:    make(map[string]string),
-		oblIdx:    make(map[oblKey]int),
-		sentinels: make(map[*types.Var]Value),
-		strs:      newStringModel(),
-		reached:   res.reached,
-	}
+	ctx := v.newCtx(pkg)
+	ctx.reached = res.reached
 
 	st := newState()
 	// Allocate fresh symbolic inputs for every parameter of Proof*.
@@ -186,20 +178,37 @@ type oblKey struct {
 }
 
 type execCtx struct {
-	v           *Verifier
-	pkg         *loader.LoadedPackage
-	decls       []smt.Decl
-	assumptions []smt.Expr // facts about inputs, asserted in every query
-	obligations []Obligation
-	oblIdx      map[oblKey]int
-	used        map[string]int
-	shared      map[string]string // term -> defined name
-	callStack   []*ast.FuncDecl
-	sentinels   map[*types.Var]Value
-	lastError   int
-	wraps       []wrapped
-	strs        stringModel
-	reached     map[*ast.FuncDecl]bool
+	v                *Verifier
+	pkg              *loader.LoadedPackage
+	decls            []smt.Decl
+	assumptions      []smt.Expr // facts about inputs, asserted in every query
+	obligations      []Obligation
+	oblIdx           map[oblKey]int
+	used             map[string]int
+	shared           map[string]string // term -> defined name
+	callStack        []*ast.FuncDecl
+	sentinels        map[*types.Var]Value
+	lastError        int
+	wraps            []wrapped
+	strs             stringModel
+	reached          map[*ast.FuncDecl]bool
+	created          []createdError
+	times            map[string]bool // names of time inputs
+	nondeterministic bool            // used Any, Assume or time.Now, so two runs are not comparable
+}
+
+func (v *Verifier) newCtx(pkg *loader.LoadedPackage) *execCtx {
+	return &execCtx{
+		v:         v,
+		pkg:       pkg,
+		used:      make(map[string]int),
+		shared:    make(map[string]string),
+		oblIdx:    make(map[oblKey]int),
+		sentinels: make(map[*types.Var]Value),
+		strs:      newStringModel(),
+		reached:   make(map[*ast.FuncDecl]bool),
+		times:     make(map[string]bool),
+	}
 }
 
 func (c *execCtx) errorf(pos token.Pos, format string, args ...any) error {
@@ -1506,6 +1515,7 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 	if isPrimitive(calleeFunc) {
 		switch calleeFunc.Name() {
 		case "Requires", "Assume":
+			c.nondeterministic = true
 			argVals, states, err := c.evalExpr(call.Args[0], st)
 			if err != nil {
 				return nil, nil, err
@@ -1538,6 +1548,7 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 			return make([]Value, len(states)), states, nil
 
 		case "Any":
+			c.nondeterministic = true
 			retType := c.pkg.Info.Types[call].Type
 			display := fmt.Sprintf("any@%d", c.pkg.Fset.Position(call.Pos()).Line)
 			val, err := c.freshSymbolic("any", c.uniqueDisplay(display), retType)

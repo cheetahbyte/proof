@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cheetahbyte/proof/internal/loader"
@@ -69,6 +70,7 @@ func main() {
 	totalProofs := 0
 	totalPassed := 0
 	totalFailed := 0
+	planted := make(map[verifier.MutantStatus]int)
 
 	for _, dir := range dirs {
 		pkgs, err := loader.LoadDir(dir)
@@ -99,6 +101,9 @@ func main() {
 			}
 			if report != nil {
 				printMutants(report, *verbose)
+				for _, m := range report.Mutants {
+					planted[m.Status]++
+				}
 			}
 		}
 	}
@@ -108,7 +113,14 @@ func main() {
 		return
 	}
 
-	fmt.Printf("\n%d proofs: %d passed, %d failed\n", totalProofs, totalPassed, totalFailed)
+	if *mutate {
+		caught, missed, unsure := planted[verifier.MutantCaught], planted[verifier.MutantMissed], planted[verifier.MutantInconclusive]
+		fmt.Printf("\nYour code:   %d of %d proofs hold\n", totalPassed, totalProofs)
+		fmt.Printf("Your proofs: notice %d of %d planted bugs (%d missed, %d unsure; %d harmless changes not counted)\n",
+			caught, caught+missed+unsure, missed, unsure, planted[verifier.MutantHarmless])
+	} else {
+		fmt.Printf("\n%d proofs: %d passed, %d failed\n", totalProofs, totalPassed, totalFailed)
+	}
 	if totalFailed > 0 {
 		os.Exit(1)
 	}
@@ -168,24 +180,30 @@ func printMutants(report *verifier.MutationReport, verbose bool) {
 			return
 		}
 	}
-	counts := make(map[verifier.MutantStatus]int)
-	for _, m := range report.Mutants {
-		counts[m.Status]++
-	}
-	fmt.Printf("\nplanted %d %s: %d caught, %d missed, %d inconclusive\n", len(report.Mutants), plural(len(report.Mutants), "bug", "bugs"),
-		counts[verifier.MutantCaught], counts[verifier.MutantMissed], counts[verifier.MutantInconclusive])
+	fmt.Printf("\nWould your proofs notice a bug? Planted %d, one at a time, in memory:\n", len(report.Mutants))
+	shown := false
 	for _, m := range report.Mutants {
 		label := map[verifier.MutantStatus]string{
-			verifier.MutantCaught: "caught", verifier.MutantMissed: "MISSED", verifier.MutantInconclusive: "unsure",
+			verifier.MutantCaught: "caught", verifier.MutantMissed: "MISSED",
+			verifier.MutantInconclusive: "unsure", verifier.MutantHarmless: "harmless",
 		}[m.Status]
-		if m.Status == verifier.MutantCaught && !verbose {
+		if !verbose && (m.Status == verifier.MutantCaught || m.Status == verifier.MutantHarmless) {
 			continue
 		}
+		shown = true
 		fmt.Printf("      %s  %s:%d (%s): %s  =>  %s", label, filepath.Base(m.Pos.Filename), m.Pos.Line, m.Func, m.From, m.To)
 		if m.CaughtBy != "" {
 			fmt.Printf("  [%s]", m.CaughtBy)
 		}
 		fmt.Println()
+		if d := m.Difference; d != nil {
+			fmt.Printf("              with     %s\n", strings.Join(d.Inputs, ", "))
+			fmt.Printf("              yours    %s\n", strings.Join(d.Original, ", "))
+			fmt.Printf("              changed  %s\n", strings.Join(d.Changed, ", "))
+		}
+	}
+	if !shown {
+		fmt.Println("      nothing missed")
 	}
 }
 

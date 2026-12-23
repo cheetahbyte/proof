@@ -57,8 +57,18 @@ proof -mutate ./...
 proof -mutate -run '^ProofSpend$' ./...    # judge a single proof
 ```
 
-It works in memory and never changes your files. A missed bug means a rule is missing, or that the change
-makes no difference to behaviour, so missed bugs do not affect the exit code. Add `-v` to list caught bugs too.
+It works in memory and never changes your files. For each missed bug it shows an input where the changed
+function behaves differently, which tells you what rule to add:
+
+```
+MISSED  admission.go:57 (Admit): tree.Active >= MaxActive  =>  tree.Active >= MaxActive-1
+        with     parent.Depth = 0, tree.Active = 3, ...
+        yours    Level.Depth = 1, error = nil
+        changed  Level.Depth = 0, error = ErrLimit
+```
+
+If that input is excluded by your `Requires`, there is nothing to add. Changes proven to make no difference are
+reported as harmless and not counted. Missed bugs do not affect the exit code. `-v` lists every planted bug.
 
 ## What PASS means
 
