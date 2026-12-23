@@ -17,7 +17,8 @@ type Decl struct {
 	Name        string
 	DisplayName string
 	Sort        Sort
-	Def         string // non-empty for a named shared subterm (define-fun) rather than an input
+	Format      func(string) string // optional display of the decimal value
+	Def         string              // non-empty for a named shared subterm (define-fun) rather than an input
 }
 
 // Status is the result of an SMT satisfiability check.
@@ -128,7 +129,11 @@ func (s *Solver) CheckSat(decls []Decl, assertions []Expr) (*CheckResult, error)
 			parsed := parseGetValue(modelText)
 			for _, d := range inputs {
 				if raw, ok := parsed[d.Name]; ok {
-					res.Model[d.DisplayName] = formatValue(raw, d.Sort)
+					val := formatValue(raw, d.Sort)
+					if d.Format != nil {
+						val = d.Format(val)
+					}
+					res.Model[d.DisplayName] = val
 				}
 			}
 		}

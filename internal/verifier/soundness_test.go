@@ -11,6 +11,22 @@ func TestSoundness(t *testing.T) {
 type Inner struct{ X int; Arr [3]int }
 func (i *Inner) Inc() { i.X++ }
 type Outer struct{ In Inner; N int }
+var ErrDeadline = errors.New("deadline")
+var ErrLimit = errors.New("limit")
+var ErrMutable = errors.New("mutable")
+func init() { ErrMutable = ErrLimit }
+type customErr struct{}
+func (*customErr) Error() string { return "custom" }
+func typedNil() error { var p *customErr; return p }
+func assignedNil() error { p := &customErr{}; p = nil; return p }
+func spend(requests, limit int, deadline, now time.Time) error {
+	if !now.Before(deadline) { return ErrDeadline }
+	if limit != 0 && requests >= limit { return ErrLimit }
+	return nil
+}
+type lease struct { until time.Time; err error }
+func (l *lease) renew(now time.Time, d time.Duration) { if now.Before(l.until) { l.until = l.until.Add(d) } else { l.err = ErrDeadline } }
+type lease2 struct{ until time.Time }
 type Embeds struct{ Inner; N int }
 
 func pick(c bool) int { if c { return 1 }; return 0 }
@@ -199,6 +215,44 @@ func boom(x int) int { if x > 3 { panic("boom") }; return x }
 			hit := c && o.In.bump(3)
 			proof.Assert(hit == (c && old < 3))
 			proof.Assert(o.In.X == old || (hit && o.In.X == 3))`},
+		{name: "errors and time", params: "requests, limit int, deadline, now time.Time", pass: true, body: `
+			err := spend(requests, limit, deadline, now)
+			proof.Assert((err == ErrDeadline) == !now.Before(deadline))
+			proof.Assert(errors.Is(err, ErrLimit) == (now.Before(deadline) && limit != 0 && requests >= limit))
+			proof.Assert((err == nil) == (now.Before(deadline) && (limit == 0 || requests < limit)))
+			proof.Cover(err == nil)`},
+		{name: "deadline boundary is refuted", params: "requests, limit int, deadline, now time.Time", body: `
+			proof.Assert(spend(requests, limit, deadline, now) != ErrDeadline || now.After(deadline))`},
+		{name: "switch on error", params: "requests, limit int, deadline, now time.Time", pass: true, body: `
+			r := 0
+			switch spend(requests, limit, deadline, now) { case nil: r = 1; case ErrLimit: r = 2; case ErrDeadline: r = 3 }
+			proof.Assert(r != 0)`},
+		{name: "errors.New results are distinct", pass: true, body: `
+			a, b := errors.New("x"), errors.New("x")
+			var e error
+			proof.Assert(a != b && a == a && a != nil && a != ErrLimit && e == nil && !errors.Is(nil, a))`},
+		{name: "nil pointer in error is not nil", pass: true, body: `
+			proof.Assert(typedNil() != nil && assignedNil() != nil)`},
+		{name: "comparing custom errors", err: true, body: `proof.Assert(typedNil() == typedNil())`},
+		{name: "reassigned sentinel", err: true, body: `proof.Assert(ErrMutable != ErrLimit)`},
+		{name: "time in structs", params: "l lease2, now time.Time, d time.Duration", pass: true, body: `
+			x := lease{until: l.until}
+			proof.Requires(d > 0)
+			x.renew(now, d)
+			proof.Assert((x.err == nil) == now.Before(l.until))
+			proof.Assert(x.err != nil || x.until.After(l.until) && x.until.Sub(l.until) == d)`},
+		{name: "time laws", params: "a, b time.Time, d time.Duration", pass: true, body: `
+			proof.Assert(a.Before(b) == b.After(a) && a.Equal(b) == (a.Compare(b) == 0))
+			proof.Assert(a.Add(d).Sub(a) == d)
+			proof.Assert((a.Sub(b) > 0) == a.After(b))
+			var z time.Time
+			proof.Assert(z.IsZero() && time.Time{}.Equal(z))`},
+		{name: "time laws in math mode", params: "a, b time.Time, d time.Duration", pass: true, cfg: verifier.Config{MathInts: true}, body: `
+			proof.Requires(d >= -time.Hour && d <= time.Hour)
+			proof.Assert(a.Add(d).Sub(a) == d && (a.Sub(b) > 0) == a.After(b))`},
+		{name: "Sub saturates", params: "a, b time.Time", body: `proof.Assert(b.Add(a.Sub(b)).Equal(a))`},
+		{name: "time ==", params: "a, b time.Time", err: true, body: `proof.Assert(a == b || true)`},
+		{name: "time.Now is arbitrary", params: "t time.Time", body: `proof.Assert(time.Now().After(t))`},
 		{name: "expression growth stays shared", params: "x int", pass: true, body: `
 			y := x
 			for i := 0; i < 15; i++ { y = y*y + y*3 + y }
@@ -207,7 +261,7 @@ func boom(x int) int { if x > 3 { panic("boom") }; return x }
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			src := "package example\n\nimport \"github.com/cheetahbyte/proof\"\n\nvar _ = proof.Assert\n" + decls +
+			src := "package example\n\nimport (\n\"errors\"\n\"time\"\n\n\"github.com/cheetahbyte/proof\"\n)\n\nvar _ = proof.Assert\n" + decls +
 				"\nfunc ProofX(" + tt.params + ") {" + tt.body + "\n}\n"
 			res := runProofSnippet(t, src, tt.cfg)[0]
 			if (res.Err != nil) != tt.err {

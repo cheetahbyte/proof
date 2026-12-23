@@ -58,11 +58,12 @@ func (v *Verifier) VerifyFunc(pkg *loader.LoadedPackage, fn *ast.FuncDecl) *Proo
 	}
 
 	ctx := &execCtx{
-		v:      v,
-		pkg:    pkg,
-		used:   make(map[string]int),
-		shared: make(map[string]string),
-		oblIdx: make(map[oblKey]int),
+		v:         v,
+		pkg:       pkg,
+		used:      make(map[string]int),
+		shared:    make(map[string]string),
+		oblIdx:    make(map[oblKey]int),
+		sentinels: make(map[*types.Var]Value),
 	}
 
 	st := newState()
@@ -190,6 +191,8 @@ type execCtx struct {
 	used        map[string]int
 	shared      map[string]string // term -> defined name
 	callStack   []*ast.FuncDecl
+	sentinels   map[*types.Var]Value
+	lastError   int
 }
 
 func (c *execCtx) errorf(pos token.Pos, format string, args ...any) error {
@@ -210,6 +213,15 @@ func (c *execCtx) uniqueName(base string) string {
 		name = fmt.Sprintf("%s!%d", name, n)
 	}
 	return name
+}
+
+// uniqueDisplay numbers repeated symbolic values from the same source line.
+func (c *execCtx) uniqueDisplay(display string) string {
+	c.used[display]++
+	if n := c.used[display]; n > 1 {
+		return fmt.Sprintf("%s#%d", display, n)
+	}
+	return display
 }
 
 var intSorts = map[types.BasicKind]smt.Sort{
@@ -259,6 +271,9 @@ func (c *execCtx) freshSymbolic(smtBase, display string, t types.Type) (Value, e
 		}
 		return Value{Kind: ValScalar, Type: t, Expr: x}, nil
 	}
+	if isTimeType(t) {
+		return c.freshTime(smtBase, display, t)
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
 		fields := make(map[string]Value, u.NumFields())
@@ -293,6 +308,12 @@ func (c *execCtx) zeroValue(t types.Type) (Value, error) {
 			return Value{Kind: ValScalar, Type: t, Expr: smt.BoolConst(false)}, nil
 		}
 		return Value{Kind: ValScalar, Type: t, Expr: smt.Int64Const(0, sort)}, nil
+	}
+	if isErrorType(t) {
+		return errorValue(0), nil
+	}
+	if isTimeType(t) {
+		return Value{Kind: ValTime, Type: t, Expr: smt.Int64Const(0, c.timeSort())}, nil
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
@@ -1049,7 +1070,11 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 		case *types.Var:
 			addr, ok := st.env[o]
 			if !ok {
-				return nil, nil, c.errorf(e.Pos(), "%s is not a local variable (package-level state is not supported)", e.Name)
+				v, err := c.sentinel(e, o)
+				if err != nil {
+					return nil, nil, err
+				}
+				return []Value{v}, []*state{st}, nil
 			}
 			return []Value{st.heap[addr]}, []*state{st}, nil
 		case *types.Const:
@@ -1113,6 +1138,13 @@ func (c *execCtx) evalExpr(expr ast.Expr, st *state) ([]Value, []*state, error) 
 				return []Value{v}, []*state{st}, nil
 			}
 		}
+		if v, isVar := c.pkg.Info.Uses[e.Sel].(*types.Var); isVar && !v.IsField() {
+			val, err := c.sentinel(e.Sel, v)
+			if err != nil {
+				return nil, nil, err
+			}
+			return []Value{val}, []*state{st}, nil
+		}
 		sel, ok := c.pkg.Info.Selections[e]
 		if !ok || sel.Kind() != types.FieldVal {
 			return nil, nil, c.errorf(e.Pos(), "unsupported selector %s", c.nodeSource(e))
@@ -1154,7 +1186,7 @@ func (c *execCtx) loadAll(expr ast.Expr, st *state) ([]Value, []*state, error) {
 // rejectInterface refuses comparisons whose dynamic types are not modelled.
 func (c *execCtx) rejectInterface(e ast.Expr) error {
 	t := c.pkg.Info.Types[e].Type
-	if _, isParam := types.Unalias(t).(*types.TypeParam); t != nil && !isParam && types.IsInterface(t) {
+	if _, isParam := types.Unalias(t).(*types.TypeParam); t != nil && !isParam && types.IsInterface(t) && !isErrorType(t) {
 		return c.errorf(e.Pos(), "comparing interface values is not supported")
 	}
 	return nil
@@ -1253,7 +1285,15 @@ func (c *execCtx) applyBinary(op string, pos token.Pos, node ast.Node, lhs, rhs 
 		isPtr := func(v Value) bool { return v.Kind == ValPtr || v.Kind == ValNil }
 		var eq smt.Expr
 		var pairs [][2]Value
+		isErr := func(v Value) bool { return v.Kind == ValError || v.Kind == ValBoxed }
 		switch {
+		case isErr(lhs) || isErr(rhs):
+			var ok bool
+			if eq, ok = errorEq(coerce(lhs, errorType), coerce(rhs, errorType)); !ok {
+				return Value{}, c.errorf(pos, "comparing errors not created by errors.New is not supported in %s", c.nodeSource(node))
+			}
+		case lhs.Kind == ValTime && rhs.Kind == ValTime:
+			return Value{}, c.errorf(pos, "comparing time.Time with == also compares location and monotonic clock; use Equal")
 		case isPtr(lhs) && isPtr(rhs):
 			eq = ptrEq(lhs, rhs)
 		case lhs.Kind == ValStruct && rhs.Kind == ValStruct:
@@ -1343,7 +1383,7 @@ func (c *execCtx) evalCompositeLit(e *ast.CompositeLit, st *state) ([]Value, []*
 					return nil, nil, err
 				}
 				for j, ns := range ss {
-					cv := curVals[i].withField(fieldName, vs[j])
+					cv := curVals[i].withField(fieldName, coerce(vs[j], curVals[i].Fields[fieldName].Type))
 					nextVals = append(nextVals, cv)
 					nextStates = append(nextStates, ns)
 				}
@@ -1377,7 +1417,7 @@ func (c *execCtx) evalCompositeLit(e *ast.CompositeLit, st *state) ([]Value, []*
 				for j, ns := range ss {
 					cv := curVals[i]
 					cv.Elems = append([]Value(nil), cv.Elems...)
-					cv.Elems[elemIdx] = vs[j]
+					cv.Elems[elemIdx] = coerce(vs[j], cv.Elems[elemIdx].Type)
 					nextVals = append(nextVals, cv)
 					nextStates = append(nextStates, ns)
 				}
@@ -1473,16 +1513,16 @@ func (c *execCtx) evalCall(call *ast.CallExpr, st *state) ([]Value, []*state, er
 		case "Any":
 			retType := c.pkg.Info.Types[call].Type
 			display := fmt.Sprintf("any@%d", c.pkg.Fset.Position(call.Pos()).Line)
-			c.used[display]++
-			if n := c.used[display]; n > 1 {
-				display = fmt.Sprintf("%s#%d", display, n)
-			}
-			val, err := c.freshSymbolic("any", display, retType)
+			val, err := c.freshSymbolic("any", c.uniqueDisplay(display), retType)
 			if err != nil {
 				return nil, nil, err
 			}
 			return []Value{val}, []*state{st}, nil
 		}
+	}
+
+	if vals, states, handled, err := c.evalStd(call, calleeFunc, recvExpr, st); handled {
+		return vals, states, err
 	}
 
 	// 5. Inline user-defined function or method!
@@ -1700,6 +1740,17 @@ func (c *execCtx) inlineCall(decl *ast.FuncDecl, recvVal *Value, args []Value, c
 			} else {
 				rv = Value{Kind: ValTuple, Items: items}
 			}
+		}
+
+		results := c.pkg.Info.Defs[decl.Name].Type().(*types.Signature).Results()
+		if rv.Kind == ValTuple {
+			items := make([]Value, len(rv.Items))
+			for i, it := range rv.Items {
+				items[i] = coerce(it, results.At(i).Type())
+			}
+			rv.Items = items
+		} else if results.Len() == 1 {
+			rv = coerce(rv, results.At(0).Type())
 		}
 
 		// Restore caller's lexical environment while keeping updated heap & pc.

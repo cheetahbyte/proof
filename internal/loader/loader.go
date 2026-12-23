@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,8 @@ type LoadedPackage struct {
 	Files      []*ast.File
 	Proofs     []*ast.FuncDecl
 	Funcs      map[*types.Func]*ast.FuncDecl
+	Globals    map[*types.Var]ast.Expr // package-level variables and their initializers
+	Mutated    map[*types.Var]bool     // package-level variables written or aliased after initialization
 }
 
 // ResolveDirs resolves Go package patterns (e.g. "./...", "./examples/budget")
@@ -139,6 +142,8 @@ func LoadDir(dir string) ([]*LoadedPackage, error) {
 			funcs[fn] = decl
 		}
 		imp.mergeInfoInto(info)
+		globals, mutated := maps.Clone(imp.globals), maps.Clone(imp.mutated)
+		scanGlobals(files, info, globals, mutated)
 		var proofs []*ast.FuncDecl
 		for _, f := range files {
 			for _, decl := range f.Decls {
@@ -165,6 +170,8 @@ func LoadDir(dir string) ([]*LoadedPackage, error) {
 			Files:      files,
 			Proofs:     proofs,
 			Funcs:      funcs,
+			Globals:    globals,
+			Mutated:    mutated,
 		})
 	}
 
@@ -178,6 +185,54 @@ func isProofName(name string) bool {
 	return ok && !unicode.IsLower(r)
 }
 
+func scanGlobals(files []*ast.File, info *types.Info, globals map[*types.Var]ast.Expr, mutated map[*types.Var]bool) {
+	mark := func(e ast.Expr) {
+		e = ast.Unparen(e)
+		if sel, ok := e.(*ast.SelectorExpr); ok {
+			e = sel.Sel
+		}
+		if id, ok := e.(*ast.Ident); ok {
+			if v, ok := info.Uses[id].(*types.Var); ok {
+				mutated[v] = true
+			}
+		}
+	}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if v, ok := info.Defs[name].(*types.Var); ok && len(vs.Values) == len(vs.Names) {
+						globals[v] = vs.Values[i]
+					}
+				}
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range n.Lhs {
+					mark(lhs)
+				}
+			case *ast.RangeStmt:
+				if n.Tok == token.ASSIGN {
+					mark(n.Key)
+					mark(n.Value)
+				}
+			case *ast.UnaryExpr:
+				if n.Op == token.AND {
+					mark(n.X)
+				}
+			}
+			return true
+		})
+	}
+}
+
 // sourceImporter resolves imported packages via go/importer.Default() for
 // standard library packages and falls back to `go list -json` + source
 // type-checking for local module packages.
@@ -188,6 +243,8 @@ type sourceImporter struct {
 	cache   map[string]*types.Package
 	funcs   map[*types.Func]*ast.FuncDecl
 	infos   []*types.Info
+	globals map[*types.Var]ast.Expr
+	mutated map[*types.Var]bool
 }
 
 func newSourceImporter(fset *token.FileSet, workDir string) *sourceImporter {
@@ -197,6 +254,8 @@ func newSourceImporter(fset *token.FileSet, workDir string) *sourceImporter {
 		std:     importer.Default(),
 		cache:   make(map[string]*types.Package),
 		funcs:   make(map[*types.Func]*ast.FuncDecl),
+		globals: make(map[*types.Var]ast.Expr),
+		mutated: make(map[*types.Var]bool),
 	}
 }
 
@@ -277,6 +336,7 @@ func (s *sourceImporter) Import(path string) (*types.Package, error) {
 	}
 	s.cache[path] = pkg
 	s.infos = append(s.infos, info)
+	scanGlobals(files, info, s.globals, s.mutated)
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {

@@ -60,7 +60,7 @@ func project(v Value, s step) (Value, error) {
 
 func updated(base Value, path []step, val Value) (Value, error) {
 	if len(path) == 0 {
-		return val, nil
+		return coerce(val, base.Type), nil
 	}
 	s, rest := path[0], path[1:]
 	if s.isField() {
@@ -122,7 +122,7 @@ func (c *execCtx) store(st *state, l loc, val Value) error {
 }
 
 func (c *execCtx) bind(st *state, v *types.Var, val Value) {
-	st.env[v] = st.alloc(c.share(val))
+	st.env[v] = st.alloc(c.share(coerce(val, v.Type())))
 }
 
 const shareThreshold = 200
@@ -131,7 +131,7 @@ const shareThreshold = 200
 // otherwise grow scripts exponentially.
 func (c *execCtx) share(v Value) Value {
 	switch v.Kind {
-	case ValScalar:
+	case ValScalar, ValError, ValTime:
 		v.Expr = c.shareExpr(v.Expr)
 	case ValStruct:
 		fields := make(map[string]Value, len(v.Fields))
@@ -381,7 +381,7 @@ func iteValue(cond smt.Expr, thenV, elseV Value) (Value, error) {
 	out := thenV
 	var err error
 	switch thenV.Kind {
-	case ValScalar:
+	case ValScalar, ValError, ValTime:
 		out.Expr = smt.Ite(cond, thenV.Expr, elseV.Expr)
 	case ValStruct:
 		out.Fields = make(map[string]Value, len(thenV.Fields))

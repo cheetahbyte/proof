@@ -61,8 +61,16 @@ Integers wrap exactly as in Go. `-check-overflow` reports wraparound as an error
 
 ## Supported Go
 
-Booleans, integers, structs (including embedding), fixed-size arrays, pointers, methods, generics
+Booleans, integers, structs (including embedding), fixed-size arrays, pointers, errors, `time.Time`, methods, generics
 over supported types, `if`, `switch`, `for`, and `range` over integers and arrays.
 
-Not supported, and reported as an error: slices, maps, strings, floats, interfaces, closures,
-`defer`, goroutines, labels, variadic calls, package-level variables, and calls into the standard library.
+Not supported, and reported as an error: slices, maps, strings, floats, interfaces other than `error`, closures,
+`defer`, goroutines, labels, variadic calls, other package-level variables, and other standard library calls.
+
+**Errors** come from `errors.New`, either in a function or in a package-level variable that is never
+reassigned in the code being checked. They can be compared with `==`, `errors.Is` and `switch`.
+Wrapping (`%w`) and `error` parameters are not supported; custom error types can only be compared with `nil`.
+
+**`time.Time`** is modelled as an instant, with `Before`, `After`, `Equal`, `Compare`, `IsZero`, `Add`, `Sub`
+and `time.Now` (any instant). Instants are assumed to be consistently ordered, which Go does not guarantee
+when mixing times with and without a monotonic clock reading. `==` is rejected; use `Equal`.
